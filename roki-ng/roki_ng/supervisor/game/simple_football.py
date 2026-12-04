@@ -53,7 +53,6 @@ class SimpleFootball:
         self.attack_heading = None
         self.keeper_glance_at = -math.inf
         self.final_keeper_check = False
-        self.rebound_turn_stamp = None
         self.search_track = None
         self.near_track = None
         self.predict_after_jump = False
@@ -63,6 +62,7 @@ class SimpleFootball:
         self.trimmed_shot = False
         self.field_ball = None
         self.last_open_shot = -math.inf
+        self.shot_retry = None
         self.detour_side = 0
         self.attack_axis = None
         self.pass_check_after = 0.
@@ -70,10 +70,10 @@ class SimpleFootball:
         self.central_lane_checked = False
         self.placed_kickoff_started = False
         self.pass_segments_left = 0
-        self.opening_jump_pending = False
-        self.opening_right_jumps_left = 0
         self.pending_toe_pass = None
         self.toe_camera_revision = None
+        self.toe_view_misses = 0
+        self.unverified_opening_jump = False
         self.kick_check = None
         self.placed_ball_reference = None
         self.placed_ball_pass = False
@@ -84,6 +84,8 @@ class SimpleFootball:
         self.goal_views = []
         self.goal_hint = None
         self.inspect_feet_first = True
+        self.close_ball_tilt = None
+        self.close_view_misses = 0
         self.waiting_ball = self.waiting_sample = self.restart_roll_side = None
         self.restart_pivot = False
         self.turn_ball = None
@@ -106,6 +108,7 @@ class SimpleFootball:
         self.orbit_face_ball = False
         self.last_ball_side = 1
         self.empty_sectors = 0
+        self.search_view_misses = 0
         self.field_sector = 0
         self.field_sector_heading = None
         self.last_score = None
@@ -160,7 +163,7 @@ class SimpleFootball:
                 continue
             _, colour, side, ends, centre = matches[0]
             if len(points)==2:
-                result.append(dict(part, colour=colour))
+                result.append(dict(part, colour=colour, inferred_from_white=True))
             else:
                 observed = points[0]
                 result.append(dict(part, kind='mapped_post', colour=colour,
@@ -169,6 +172,7 @@ class SimpleFootball:
         return result
 
     def cancel_special(self, reason):
+        self.shot_retry = None
         self.search_track = None
         self.near_track = None
         self.predict_after_jump = False
@@ -176,6 +180,7 @@ class SimpleFootball:
         self.keeper_glance_at = -math.inf
         self.final_keeper_check = False
         self.empty_sectors = self.field_sector = 0
+        self.search_view_misses = 0
         self.field_sector_heading = None
         if reason == 'fall' and self.opening_touch_required:
             # The placement is lost. Reacquire visually with the weak-touch
@@ -185,8 +190,6 @@ class SimpleFootball:
         self.check_shot_view = self.trimmed_shot = False
         self.start_heading_pending = False
         self.pass_segments_left = 0
-        self.opening_jump_pending = False
-        self.opening_right_jumps_left = 0
         self.pending_toe_pass = None
         self.toe_camera_revision = None
         self.kick_check = None
@@ -211,6 +214,8 @@ class SimpleFootball:
         self.goal_scan_needed = True
         self.last_goal_scan = -math.inf
         self.approach_glance_after = None
+        self.close_ball_tilt = None
+        self.close_view_misses = 0
         self.landing_pan = None
         self.fine_heading_attempts = 0
         if self.kick_direction == 'kickoff_left':
@@ -342,6 +347,8 @@ class SimpleFootball:
         if self.expired():
             self.cancel_special('30 second deadline')
             return False
+        if op in ('game.walk', 'game.jump', 'motion.kick'):
+            self.shot_retry = None
         self.last_scene = None
         await self.g._call('detection', 'football.pose', {'active': False, 'note': self.note})
         if not self.g._same_plan(revision):
@@ -360,7 +367,7 @@ class SimpleFootball:
             self.expected_gaze.forget_velocity()
         self.goal_views.clear()  # Body-relative endpoints cannot survive a body motion.
         self.sectors_left = 6
-        result = await self.g._move(op, args, monitor_ball=op == 'game.walk' and args.get('kind') != 'kickoff' and self.g.info.get('phase') not in ('simple_entry', 'simple_predicted_approach', 'simple_search_walk'))
+        result = await self.g._move(op, args, monitor_ball=op == 'game.walk' and args.get('kind') not in ('kickoff', 'opening_follow_steps') and self.g.info.get('phase') not in ('simple_entry', 'simple_predicted_approach', 'simple_search_walk'))
         if not result:
             self.cancel_special('motion interrupted')
         elif op == 'game.walk':
@@ -379,7 +386,8 @@ class SimpleFootball:
         yaw, _ = await self.g._imu()
         if not self.g._same_plan(revision):
             return False
-        return await self.move('game.walk', dict(kind='omni', distance_m=distance,
+        kind = 'pursuit' if not self.danger and not self.opening_touch_required and distance > 0 and abs(course) <= math.radians(30) else 'omni'
+        return await self.move('game.walk', dict(kind=kind, distance_m=distance,
                                                 course=course, heading=0., yaw_offset=wrap(-yaw),
                                                 keep_crouch=self.opening_touch_required))
 
@@ -432,7 +440,7 @@ class SimpleFootball:
         age = time.monotonic()-track.stamp
         local_only = odom.confidence == 'degraded'
         rolling = (not self.opening_touch_required and
-                   (track.source == 'kick_direction' or math.hypot(*track.velocity) > .12))
+                   (track.source in ('kick_direction', 'opening_direction') or math.hypot(*track.velocity) > .12))
         local_age = 5 if rolling else 3
         if track.pose_revision != odom.pose_revision or not 0 <= age < (local_age if local_only else 8):
             return False
@@ -445,22 +453,27 @@ class SimpleFootball:
             # Lead the rolling ball by the time to complete a short approach.
             lead = min(.75, age + .30) if rolling else min(.7, age)
             predicted = x + v * lead
-            target.append(predicted if local_only else max(-margin, min(margin, predicted)))
+            target.append(predicted if local_only or track.source == 'opening_direction' else max(-margin, min(margin, predicted)))
         x, y = odom.body_point(target)
         distance = math.hypot(x, y)
         if distance < .16:
             return False
+        if track.source == 'camera' and not self.opening_touch_required and distance <= .30:
+            self.near = self.inspect_feet_first = True
+            self.describe('simple_ball_recheck', 'reacquire near ball at the toes before fine jumps')
+            return True
         bearing = math.atan2(y, x)
         # Search allowance, not a measured statistical confidence interval.
         radius = (.06 if track.source == 'camera' else .25) + .12*age + .55*max(0., odom.path-track.path)
         self.describe('simple_predicted_approach',
                       f'last ball area x={x:.2f} y={y:+.2f}m age={age:.1f}s '
                       f'radius={radius:.2f}m source={track.source}')
-        if abs(bearing) > math.radians(55):
-            if await self.turn(bearing) and rolling and self.rebound_turn_stamp != track.stamp:
-                # A turn changes heading, but it has not reached the search point.
-                self.rebound_turn_stamp = track.stamp
-                self.search_track = track
+        if track.source == 'camera' and (age > .5 or radius >= distance):
+            return False
+        if abs(bearing) > math.radians(10):
+            # A prediction can point the robot towards the ball. Verify the
+            # new bearing on camera before driving in that direction.
+            await self.turn(bearing, tolerance=10)
         else:
             travel = min(.12 if local_only else .25, max(.05, distance-max(.12, radius/2)))
             scene = self.last_scene or {}
@@ -470,7 +483,7 @@ class SimpleFootball:
                     c, sn = math.cos(bearing), math.sin(bearing)
                     if 0 <= ox*c+oy*sn <= travel+.13 and abs(oy*c-ox*sn) < part['radius']+.13:
                         return False
-            return await self.walk(travel, bearing)
+            return await self.walk(travel, 0.)
         return True
 
     async def follow_hidden_ball(self, scene):
@@ -491,23 +504,32 @@ class SimpleFootball:
         direction = ('left' if lateral > 0 else 'right') if abs(lateral) > .055 else 'forward'
         if (direction == 'forward' and x < .13) or self.jump_corridor_blocked(scene, direction, .5):
             return False
-        self.describe('simple_ball_prediction', f'ball hidden; expected x={x:.2f} y={y:+.2f}m; half jump {direction}')
+        self.describe('simple_ball_prediction', f'ball hidden; expected x={x:.2f} y={y:+.2f}m; jump {direction}')
         self.last_scene = scene
         await self.jump(direction, .5)
         return True
+
+    def jump_fraction(self, direction, requested):
+        if not self.danger and self.entry != 'goalkeeper':
+            return 1.
+        return 1. if direction in ('left', 'right') else max(.1, min(1., requested))
 
     async def jump(self, direction, fraction=1., *, alignment=False):
         scene = self.last_scene or {}
         if alignment and direction in ('forward', 'backward', 'left', 'right') and 0 <= time.monotonic()-scene.get('received', 0) <= .5:
             intended = direction
             if self.jump_corridor_blocked(scene, direction, fraction):
-                _, oy = min(scene['frame_obstacles'], key=lambda item: math.hypot(*item[0]))[0]
-                alternatives = ('right', 'left') if oy >= 0 else ('left', 'right')
+                if not self.opening_touch_required and not self.danger and self.entry != 'goalkeeper':
+                    alternatives = ('left',)
+                else:
+                    _, oy = min(scene['frame_obstacles'], key=lambda item: math.hypot(*item[0]))[0]
+                    alternatives = ('right', 'left') if oy >= 0 else ('left', 'right')
                 direction = next((side for side in alternatives if not self.jump_corridor_blocked(scene, side, fraction)), None)
                 if direction is None:
-                    self.describe('simple_pass_blocked', 'both lateral landing corridors blocked; reobserve')
+                    self.describe('simple_pass_blocked', 'no clear landing on the permitted side; reobserve')
                     return False
                 self.describe('simple_jump_detour', f'{intended} blocked; jump {direction}, then reobserve')
+        fraction = self.jump_fraction(direction, fraction)
         if self.goal_memory is not None:
             if direction in ('left', 'right'):
                 self.goal_memory['side_mm'] += abs(self.p[f'motion.jump_{direction}_mm'])*max(.1, min(1., fraction))
@@ -553,9 +575,16 @@ class SimpleFootball:
         tilt = self.p['game.head_tilt'] if travelling else min(0, self.p['head.field_tilt']+500)
         revision = self.g.revision
         self.describe('simple_search', f'viewpoint {index}; looking into sector {1+self.field_sector%6}/6')
-        scene = await self.look(pan, tilt)
+        if self.search_view_misses:
+            offsets = (0, -900, 900, -1800, 1800)
+            pan = max(-2200, min(2200, pan + offsets[self.search_view_misses % len(offsets)]))
+            if self.search_view_misses % 2:
+                tilt = self.p['head.field_tilt']
+        scene = await self.look(pan, tilt, wait_ball=True) if self.search_view_misses else await self.look(pan, tilt)
         if not self.g._same_plan(revision):
             return
+        if scene and scene.get('confirmed'):
+            self.search_view_misses = 0
         if scene and scene.get('ball'):
             self.empty_sectors = self.field_sector = 0
             self.field_sector_heading = None
@@ -565,6 +594,8 @@ class SimpleFootball:
             await self.attack_after_pass(scene['ball'], assemble_goals(scene.get('parts', []), self.specs))
             return
         if not scene or not scene.get('confirmed'):
+            self.search_view_misses += 1
+            self.describe('simple_search_no_image', f'unconfirmed field view {self.search_view_misses}; change head pose')
             return
         if travelling:
             self.describe('simple_search_walk', f'search viewpoint {index}; remaining {distance:.2f}m')
@@ -604,14 +635,14 @@ class SimpleFootball:
             if not await self.turn(error, alignment=self.near):
                 return
 
-    async def look(self, pan, tilt, *, wait_ball=False, single_frame=False):
+    async def look(self, pan, tilt, *, wait_ball=False, single_frame=False, goal_view=False):
         if self.expired() or not self.g._allowed() or getattr(self.g, 'vision_retry_at', 0):
             return None
         revision = self.g.revision
         await self.g._call('detection', 'football.pose', {'active': False, 'note': self.note})
         if not self.g._same_plan(revision) or getattr(self.g, 'vision_retry_at', 0):
             return None
-        toe_view = self.pending_toe_pass is not None and pan == 0 and tilt == -2100
+        toe_view = (self.pending_toe_pass is not None or self.kick_check is not None) and pan == 0 and tilt == -2100
         if not toe_view or self.toe_camera_revision != revision:
             self.toe_camera_revision = None
             if not await self.g._move('game.head', {'pan': pan, 'tilt': tilt}):
@@ -627,18 +658,24 @@ class SimpleFootball:
         await self.g._call('detection', 'football.pose', dict(active=True, pose_id=pose_id,
                          pan=pan, tilt=tilt, after=time.monotonic(), note=self.note,
                          height_m=getattr(self, 'observation_height', None),
-                         kick_feedback=(tilt == -2100 and (self.pending_toe_pass is not None or self.kick_check is not None)),
+                         kick_feedback=(pan == 0 and tilt <= -1500 and (self.pending_toe_pass is not None or self.kick_check is not None)),
+                         ball_search=not goal_view and (self.g.info.get('phase') in ('simple_search', 'simple_search_no_image')
+                                      or (not self.opening_touch_required and pan == 0 and (tilt <= -1700 or tilt == self.close_ball_tilt))),
                          goal_bearing_only=getattr(self, 'goal_bearing_only', False),
                          goal_veto_enabled=not self.danger and not getattr(self, 'goal_bearing_only', False)))
         last_confirmed = None
         near_inspection = (not self.danger and pan == 0 and tilt <= -1700
                            and (self.pending_toe_pass is not None or self.kick_check is not None
                                 or self.near or self.ball_range <= .35))
-        wait_seconds = 1.05 if wait_ball else .65
+        wait_seconds = 1.6 if goal_view else (1.05 if wait_ball else .65)
         if near_inspection:
             # One fresh exposure at kickoff; two in open play if the ball tracker
             # has to rebuild its history after a head motion at 5 FPS.
-            wait_seconds = .24 if self.pending_toe_pass is not None else .44
+            wait_seconds = .24 if self.pending_toe_pass is not None else (1.05 if wait_ball else .44)
+        if wait_ball and (toe_view or self.kick_check is not None):
+            # A pose change resets the tracker. Keep this view active long enough
+            # for two exposures; return immediately when the toe and ball agree.
+            wait_seconds = 1.8
         until = time.monotonic() + wait_seconds
         while self.g._same_plan(revision) and time.monotonic() < until and not self.expired():
             scene = await self.g._call('detection', 'football.status')
@@ -650,8 +687,11 @@ class SimpleFootball:
                 self.last_usable_frame = time.monotonic()
                 self.blind_heading_checked = False
                 scene = dict(scene, ball=scene.get('ball'), parts=self.associate_posts(scene.get('parts') or []))
+                if (toe_view and self.pending_toe_pass is not None and not scene['ball']
+                        and scene.get('toe_ball_sample') and scene.get('toe_sample')):
+                    return dict(scene, ball=scene['toe_ball_sample'], foot=scene['toe_sample'])
                 if ((single_frame and (not near_inspection or scene.get('confirmed')))
-                        or (near_inspection and scene.get('ball') and not scene.get('confirmed'))):
+                        or (near_inspection and self.kick_check is None and scene.get('ball') and not scene.get('confirmed'))):
                     if scene.get('confirmed'):
                         self.remember_gaze(scene)
                         self.remember_near_ball(scene)
@@ -663,7 +703,13 @@ class SimpleFootball:
                         self.remember_near_ball(scene)
                     last_confirmed = scene
                 if scene.get('confirmed') and (not wait_ball or scene.get('ball')):
-                    return scene
+                    if (pan == 0 and not self.danger and not self.opening_touch_required and not goal_view
+                            and scene.get('ball') and tilt < 0 and math.hypot(*scene['ball']) <= .35):
+                        self.close_ball_tilt = tilt
+                        self.close_view_misses = 0
+                    if not goal_view or any(goal['colour'] == self.enemy and goal.get('shootable')
+                                            for goal in assemble_goals(scene['parts'], self.specs)):
+                        return scene
             await asyncio.sleep(.025)
         if (last_confirmed and self.g._same_plan(revision) and not self.expired()
                 and 0 <= time.monotonic()-last_confirmed['received'] <= .5):
@@ -690,6 +736,11 @@ class SimpleFootball:
         if imu is None:
             return
         yaw, epoch = imu
+        if self.entry == 'in_play':
+            self.attack_axis = yaw
+            self.expected_gaze.remember('start_goal', (1., 0.), yaw=yaw, epoch=epoch, now=time.monotonic())
+            self.start_heading_pending = False
+            return
         pose = GameOdometry(self.p, self.entry, yaw)
         goal = self.specs[1-self.p['match.own_goal']]
         relative = wrap(math.atan2(goal['y']-pose.y, goal['x']-pose.x)-pose.yaw)
@@ -853,7 +904,7 @@ class SimpleFootball:
             direction, error = ('forward' if dx >= 0 else 'backward'), abs(dx)
         travel_mm = self.p[f'motion.jump_{direction}_mm']
         fraction = min(.5, 1000*min(.020, error)/travel_mm)
-        self.describe('simple_foot_jump', f'short {direction} jump; reobserve ball after landing')
+        self.describe('simple_foot_jump', f'{direction} jump at {self.jump_fraction(direction, fraction):.0%}; reobserve ball after landing')
         ball = (self.last_scene or {}).get('ball')
         if await self.jump(direction, fraction, alignment=True) and ball and not self.opening_touch_required:
             if self.g.info.get('phase') == 'simple_jump_detour':
@@ -861,7 +912,7 @@ class SimpleFootball:
                 return
             # Predict the viewing direction only. The next motion still needs a new frame.
             x, y = ball
-            forward, lateral = jump_delta(self.p, direction, max(.1, fraction))
+            forward, lateral = jump_delta(self.p, direction, self.jump_fraction(direction, fraction))
             bearing = math.atan2(y-lateral, max(.04, x-forward))
             tick = self.g.s.params.backend.Robot.camera.pan_sign * .00058909
             self.landing_pan = max(-1000, min(1000, round(bearing/tick)))
@@ -875,6 +926,13 @@ class SimpleFootball:
         if not await self.g._prepare(self.p, self.entry) or not self.g._same_plan(revision):
             return None, []
         self.remember_start_heading()
+        if self.entry == 'in_play' and self.start_heading_pending:
+            # Body preparation has verified a fresh upright IMU. Poll it when
+            # the asynchronous telemetry cache has not published the sample.
+            yaw, fallen = await self.g._imu()
+            if not fallen and self.g._same_plan(revision):
+                self.attack_axis = yaw
+                self.start_heading_pending = False
         began = time.monotonic()
         ball_scene = None
 
@@ -896,13 +954,23 @@ class SimpleFootball:
                 record(scene)
         elif goals:
             field = self.p['head.field_tilt']
-            if final_aim:
+            if not self.danger and not self.opening_touch_required:
+                field = min(0, field+650)  # Raised view includes the full taped frame.
+            elif final_aim:
                 field = min(0, field+400)  # Include the crossbar as well as the post bases.
             poses = [(0, field), (-1778, field), (-2666, 0), (0, 0), (1778, field), (2666, 0)]
             hint, self.goal_hint = self.goal_hint, None
             predicted = self.expected_pan('enemy_goal')
             if predicted is None:
                 predicted = self.expected_pan('post')
+            if self.attack_axis is not None and not self.opening_touch_required and not self.danger:
+                heading = self.attack_heading if time.monotonic()-self.attack_seen_at < 5 else None
+                yaw, fallen = await self.g._imu()
+                if fallen or not self.g._same_plan(revision):
+                    return None, []
+                error = wrap((self.attack_axis if heading is None else heading)-yaw)
+                tick = self.g.s.params.backend.Robot.camera.pan_sign*.00058909
+                predicted = round(error/tick)
             centred_pan = None
             # Near the ball, one directed glance suffices before lowering the head.
             # If no direction is known, retain the normal two-view search.
@@ -922,11 +990,21 @@ class SimpleFootball:
                 else:
                     self.scan += 1
                     self.sectors_left = max(0, self.sectors_left-1)
-                scene = await self.look(*pose)
+                scene = await self.look(*pose, goal_view=True)
                 if not self.g._same_plan(revision):
                     return None, []
                 if scene:
                     record(scene)
+                    if not self.danger and not self.opening_touch_required and scene.get('confirmed'):
+                        openings = [g for g in assemble_goals(scene['parts'], self.specs)
+                                    if g['colour'] == self.enemy and g.get('shootable')]
+                        if len(openings) == 1:
+                            yaw, fallen = await self.g._imu()
+                            if fallen or not self.g._same_plan(revision):
+                                return None, []
+                            gx, gy = (sum(v)/2 for v in zip(*openings[0]['ends']))
+                            self.attack_axis = wrap(yaw + math.atan2(gy, gx))
+                            self.g.s.log('game', 'INFO', f'Opponent opening confirmed: {self.enemy}, pan={pose[0]} tilt={pose[1]}')
                     if final_aim:
                         hints = [part for part in scene['parts'] if part['colour'] == self.enemy and part['kind'] == 'colour']
                         if hints:
@@ -956,7 +1034,30 @@ class SimpleFootball:
             yaw, _ = await self.g._imu()
             sign = self.g.s.params.backend.Robot.camera.pan_sign
             ball_pan = max(-2666, min(2666, round(wrap(bearing+old_yaw-yaw)/(sign*.00058909))))
-        scene = await self.look(ball_pan or 0, near_tilt, wait_ball=True)
+        # First check straight ahead. A predicted side bearing is a search hint
+        # only after the ball has actually disappeared from the forward view.
+        locked = self.close_ball_tilt is not None
+        if locked:
+            near_tilt, ball_pan, turn_ball = self.close_ball_tilt, 0, None
+            self.restart_roll_side = None
+        scene = await self.look(0, near_tilt, wait_ball=True)
+        if locked:
+            if scene and scene.get('ball'):
+                self.close_view_misses = 0
+                if math.hypot(*scene['ball']) > .35:
+                    self.close_ball_tilt = None
+            else:
+                self.close_view_misses += 1
+                if self.close_view_misses < 3:
+                    self.last_scene = scene
+                    return None, []
+                self.close_ball_tilt = None
+        if (foot_view and not self.opening_touch_required and not (scene and scene.get('ball'))
+                and self.g._same_plan(revision)):
+            # A 20–30 cm ball may already be above the toe view. Keep pan centred.
+            scene = await self.look(0, self.p['game.head_tilt'], wait_ball=True)
+        if ball_pan and not (scene and scene.get('ball')) and self.g._same_plan(revision):
+            scene = await self.look(ball_pan, near_tilt, wait_ball=True)
         roll_side, self.restart_roll_side = self.restart_roll_side, None
         if roll_side and (not scene or not scene.get('ball')) and self.g._same_plan(revision):
             # A diagonal pass can cross the entire front view during a head move.
@@ -1003,7 +1104,7 @@ class SimpleFootball:
         self.keeper_glance_at = time.monotonic()
         revision = self.g.revision
         self.describe('simple_keeper_view', 'one look into the opponent goal')
-        view = await self.look(0, -220)
+        view = await self.look(self.expected_pan('enemy_goal') or 0, -220, goal_view=True)
         if not self.g._same_plan(revision):
             return
         goals = assemble_goals((view or {}).get('parts', []), self.specs)
@@ -1056,6 +1157,9 @@ class SimpleFootball:
         x, y = ball
         distance = math.hypot(x, y)
         self.ball_range = distance
+        if not self.opening_touch_required and distance > .30:
+            await self.approach_visible_ball(ball, scene)
+            return
         goal = next((g for g in goals if g['colour'] == self.enemy and g.get('shootable')), None)
         radius = self.p['game.ball_diameter_m']/2
         if goal and 'keepers' in goal.get('opening_source', {}):
@@ -1073,7 +1177,7 @@ class SimpleFootball:
         target = self.attack_heading if time.monotonic()-self.attack_seen_at < 5 and self.attack_heading is not None else self.attack_axis
         odom = getattr(self.g, 'odometry', None)
         map_tolerance = None
-        if odom and time.monotonic()-self.attack_seen_at >= 5:
+        if odom and odom.confidence != 'degraded' and time.monotonic()-self.attack_seen_at >= 5:
             map_tolerance = 0.
         if map_tolerance is not None and odom.confidence != 'degraded':
             enemy = self.specs[1-self.p['match.own_goal']]
@@ -1082,7 +1186,7 @@ class SimpleFootball:
             if (not self.central_lane_checked and not self.placed_kickoff_started and
                     .23 < x < .40 and abs(y) < .06 and math.hypot(*ball_field) < .09):
                 self.central_lane_checked = True
-                view = await self.look(0, self.p['head.field_tilt'])
+                view = await self.look(0, self.p['head.field_tilt'], goal_view=True)
                 if not self.g._same_plan(revision):
                     return
                 screened = any(part['kind'] == 'obstacle' and x < part['points'][0][0] < x+.65
@@ -1099,7 +1203,7 @@ class SimpleFootball:
             gx, gy = odom.body_point((enemy['x'], aim_y))
             goal_range = math.hypot(gx-x, gy-y)
             allowance = odom.position_error_m()
-            if goal_range > max(.25, allowance):
+            if goal_range > max(.25, allowance) and (target is None or allowance < enemy['width']/2):
                 target = wrap(yaw+math.atan2(gy-y,gx-x))
                 # The entire projected ray uncertainty must fit inside the mouth.
                 free_half_width = max(0., enemy['width']/2-radius-allowance)
@@ -1107,6 +1211,8 @@ class SimpleFootball:
         visual_aim = (self.keeper_aim and time.monotonic()-self.keeper_aim[1] <= 18
                       and (self.keeper_aim[2] is None or odom and
                            math.dist(odom.field_point(ball),self.keeper_aim[2]) < .18))
+        if windows:
+            visual_aim = False  # Current opponent opening takes precedence over a previous shot.
         if visual_aim:
             target = self.keeper_aim[0]
             map_tolerance = None
@@ -1114,20 +1220,30 @@ class SimpleFootball:
         # right foot has a measured metric window, so a left strike needs
         # visual confirmation at the toe as well as a left-sided ball.
         foot = scene.get('foot')
-        visible_reach = bool(foot and foot['aligned'] and -.05 <= foot['gap_ratio'] <= .4)
+        visible_reach = self.visual_strike_ready(foot)
         use_left = (not self.opening_touch_required and visible_reach and
-                    foot['leg'] == 'left' and y > .020 and distance <= .22)
+                    foot['leg'] == 'left')
         leg = 'left' if use_left else 'right'
         offset = self.p['game.kick_offset_mm']/1000
         toe = self.p['game.soft_kick.right.toe_x_mm']/1000
         if use_left:
             offset = -offset
-        ready = (foot['leg'] == leg and visible_reach
-                 if foot else toe > 0 and -.01 <= x-radius-toe <= .04 and abs(y+offset) <= .024)
-        # Both estimates come from this camera frame. A partially obscured toe
-        # can miss the dark tip even with the ball inside its measured reach.
-        calibrated = (leg == 'right' and toe > 0 and -.012 <= x-radius-toe <= .04 and abs(y+offset) <= .027)
-        ready |= calibrated and (not foot or foot['leg'] == leg)
+        gap = x-radius-toe
+        # On the field 1–3 cm worked reliably, and 4 cm barely made contact.
+        # A projected point can be optimistic. Aim for the inner part of that range.
+        calibrated = leg == 'right' and toe > 0 and -12 <= round(gap*1000) <= 20 and abs(y+offset) <= .024
+        ready = visible_reach and foot['leg'] == leg if foot else calibrated
+        if self.shot_retry:
+            previous, args, shot_yaw, fired = self.shot_retry
+            self.shot_retry = None
+            if (stamp > fired and time.monotonic()-fired <= 10 and math.dist(ball, previous) <= radius
+                    and abs(wrap(yaw-shot_yaw)) <= math.radians(10) and ready and leg == args['leg']
+                    and not any(own_goal_blocks(ball, g, radius) for g in goals if g['colour'] == self.own)
+                    and not self.jump_corridor_blocked(scene, 'forward')):
+                self.describe('simple_follow_up', 'ball remained at striking foot after first shot')
+                await self.strike(args)
+                self.last_open_shot = time.monotonic()
+                return
         # Compare the nearest observed opponent surface to the ball.
         clearance = min((math.dist(ball, part['points'][0]) - part['radius']
                          for part in scene.get('parts', []) if part['kind'] == 'obstacle'),
@@ -1137,7 +1253,32 @@ class SimpleFootball:
                       for part in scene.get('parts', []) if part['kind'] == 'obstacle')
         fast_shot = (not self.opening_touch_required and not blocked and ready and clearance <= .30 and
                      any(shot_clear(ball, goal | {'ends': window}, 0.) for window in windows))
-        if not fast_shot and distance <= .22 and ready and self.keeper_aim and not visual_aim and not self.final_keeper_check:
+        if (not self.opening_touch_required and not self.orbit_face_ball and not ready and x > 0
+                and x - radius - toe > .10 and distance <= .30):
+            # Close the visible floor gap before orbiting to face the goal.
+            self.near = self.inspect_feet_first = True
+            bearing = math.atan2(y, x)
+            if abs(bearing) > math.radians(30):
+                await self.turn(bearing, alignment=True, tolerance=10)
+            else:
+                self.describe('simple_close_ball', 'hop forward to 10 cm toe-to-ball clearance')
+                await self.jump('forward', 1., alignment=True)
+            return
+        if target is None and odom and self.entry != 'in_play':
+            if odom.confidence == 'degraded':
+                target = wrap(odom.home_heading - odom.yaw_offset)
+            else:
+                enemy = self.specs[1-self.p['match.own_goal']]
+                gx, gy = odom.body_point((enemy['x'], enemy['y']))
+                target = wrap(yaw + math.atan2(gy-y, gx-x))
+        if target is None:
+            target = self.remembered_goal_heading()
+        if target is None:
+            self.describe('simple_goal_search', f'locate {self.enemy} goal before orbit')
+            self.goal_scan_needed = self.near = True
+            return
+        error = wrap(target-yaw)
+        if abs(error) <= math.radians(15) and not fast_shot and distance <= .22 and ready and self.keeper_aim and not visual_aim and not windows and not self.final_keeper_check:
             # Do this even when odometry supplies a plausible fallback course.
             self.final_keeper_check = True
             self.trimmed_shot = False
@@ -1148,28 +1289,40 @@ class SimpleFootball:
             if self.g._same_plan(revision):
                 self.ball_refresh_after = time.monotonic()
             return
-        if target is None and odom:
-            if odom.confidence == 'degraded':
-                target = wrap(odom.home_heading - odom.yaw_offset)
-            else:
-                enemy = self.specs[1-self.p['match.own_goal']]
-                gx, gy = odom.body_point((enemy['x'], enemy['y']))
-                target = wrap(yaw + math.atan2(gy-y, gx-x))
-        if target is None:
-            target = self.remembered_goal_heading()
-        if target is None:
-            self.goal_scan_needed = self.near = True
-            return
-        error = wrap(target-yaw)
         aim_limit = 12
         known_lane = target is not None and abs(error) <= math.radians(aim_limit)
         if distance > .24:
             self.trimmed_shot = False
-        if (self.placed_kickoff_started and not ready and .18 < distance < .28
-                and abs(error) < math.radians(18) and self.keeper_glance_at == -math.inf):
+        if (self.placed_kickoff_started and self.close_ball_tilt is None and not ready and .18 < distance < .28
+                and abs(error) <= math.radians(15) and self.keeper_glance_at == -math.inf):
             # Aim before entering striking reach; a large turn at the toe can
             # sweep the ball aside. The next frame places the foot on this ray.
             await self.observe_keeper(ball,yaw)
+            return
+        if self.orbit_face_ball:
+            self.orbit_face_ball = False
+            if distance <= .30 and abs(error) > math.radians(5) and not fast_shot:
+                # Complete this arc towards the shot line even if the head has
+                # already centred the ball or an intervening frame missed it.
+                course = math.atan2(y, x)
+                stride_angle = abs(self.p['motion.jump_yaw_ccw' if error > 0 else 'motion.jump_yaw_cw'])
+                correction = math.copysign(min(abs(error), stride_angle), error)
+                if course*error < 0 and abs(course) > math.radians(10):
+                    self.describe('simple_face_ball', f'recentre ball {math.degrees(course):+.0f}deg before goal turn')
+                    await self.turn(course, alignment=True, tolerance=10)
+                    return
+                if course*error > 0 and abs(course) > math.radians(5):
+                    correction = math.copysign(min(abs(correction), abs(course)), error)
+                self.describe('simple_orbit_face', f'turn towards {self.enemy} goal; residual {math.degrees(error):+.0f}deg')
+                await self.turn(correction, alignment=True, tolerance=5)
+                return
+        if (not self.opening_touch_required and 0 < x and distance <= .30
+                and abs(error) > math.radians(15) and not fast_shot):
+            direction = 'left'
+            self.describe('simple_orbit', f'{direction} full lateral jump around the ball')
+            self.near = self.inspect_feet_first = True
+            if await self.jump(direction, 1., alignment=True):
+                self.orbit_face_ball = self.g.info.get('phase') != 'simple_jump_detour'
             return
         if visual_aim and not ready and .18 <= distance <= .30 and abs(error)>math.radians(6):
             self.describe('simple_aim_adjust', 'align before the final approach')
@@ -1177,21 +1330,16 @@ class SimpleFootball:
             return
         if fast_shot:
             on_target = True
-        elif distance <= .22 and ready:
+        elif ready and (visible_reach or distance <= .22):
             if not self.final_keeper_check and not rechecked and not known_lane and not windows and time.monotonic()-self.keeper_glance_at > 12:
                 await self.observe_keeper(ball,yaw)
-                return
-            if self.p.get('sim.precise_strike') and visual_aim and not self.trimmed_shot and abs(error) > math.radians(3):
-                self.trimmed_shot = True
-                self.describe('simple_aim_adjust', 'reduce free-window heading error once at the toe')
-                await self.turn(error, tolerance=3)
                 return
             if visual_aim and abs(error) > math.radians(8 if self.trimmed_shot else 5):
                 self.trimmed_shot = True
                 self.describe('simple_aim_adjust', 'turn towards visual free-window centre')
                 await self.turn(error, tolerance=5)
                 return
-            if not visual_aim and not rechecked and not (calibrated and known_lane):
+            if not visual_aim and not rechecked and not ((visible_reach or calibrated) and known_lane):
                 self.check_shot_view = True
                 self.describe('simple_aim_check', 'check opponent goal, then confirm ball at toe')
                 return
@@ -1217,6 +1365,11 @@ class SimpleFootball:
                 on_target = abs(error) < tolerance
         else:
             on_target = False
+        if (on_target and not self.opening_touch_required and abs(error) <= math.radians(15)
+                and not (self.final_keeper_check or rechecked or windows or visual_aim)):
+            self.final_keeper_check = True
+            await self.observe_keeper(ball, yaw)
+            return
         if on_target:
             own = next((g for g in goals if g['colour'] == self.own), None)
             if own_goal_blocks(ball, own, radius) or (goal and goal.get('opening_source', {}).get('occupied') and not windows):
@@ -1229,7 +1382,9 @@ class SimpleFootball:
             self.shot_deadline = stamp+.5
             reach_source = 'visible toe' if visible_reach else 'projected ball at calibrated foot'
             self.describe('simple_kick', f'{reach_source}; {len(windows)} free windows; aim error {math.degrees(error):+.1f}deg')
-            if await self.strike(dict(leg=leg, power=80, offset=max(-60, min(80, round(abs(y)*1000)-62)))):
+            args = dict(leg=leg, power=80, offset=max(-60, min(80, round(abs(y)*1000)-62)))
+            if await self.strike(args):
+                self.shot_retry = (tuple(ball), args, yaw, time.monotonic())
                 self.near = False
                 self.goal_scan_needed = True
                 self.attack_heading = None
@@ -1238,13 +1393,35 @@ class SimpleFootball:
                 self.keeper_glance_at = -math.inf
                 self.final_keeper_check = False
                 self.last_open_shot = time.monotonic()
-                self.ball_range = .65  # Inspect the outgoing ball and any rebound.
+                self.inspect_feet_first = True
+                self.goal_scan_needed = False
+                self.ball_range = distance
+            return
+        if not self.opening_touch_required and distance <= .30 and abs(error) <= math.radians(18):
+            self.near = True
+            self.inspect_feet_first = True
+            # Reobserve at the toes after every hop. Walking here can push the
+            # ball away before the calibrated foot window is reached.
+            if ready and abs(error) > math.radians(8):
+                await self.turn(error, alignment=True, tolerance=7)
+            elif ready:
+                self.check_shot_view = True
+            else:
+                if foot and foot.get('tips') and foot.get('ball_rect') and foot['leg'] == leg:
+                    dx, dy = self.visual_adjustment(foot)
+                else:
+                    dx, dy = gap-.012, y+offset
+                await self.short_foot_jump(dx, dy)
             return
         # Leave space for turning and lateral foot placement before closing.
         turning = abs(error) > math.radians(14) or (ready and distance <= .22 and bool(windows))
         setback = .22 if turning else max(.10, toe+radius+.015)
         dx = x - setback*math.cos(error) - offset*math.sin(error)
         dy = y - setback*math.sin(error) + offset*math.cos(error)
+        if not self.opening_touch_required and distance > .30 and x > 0:
+            # Aim the body for the shot only once the ball is within setup range.
+            dx, dy = (1-.26/distance)*x, (1-.26/distance)*y
+            turning = False
         if turning and distance < .36:
             if abs(dy) <= .075 and dx >= -.075:
                 self.describe('simple_attack_turn', 'ball behind approach point; align to shot')
@@ -1258,14 +1435,14 @@ class SimpleFootball:
                 self.describe('simple_attack_turn', 'turn towards goal behind ball')
                 await self.turn(error, tolerance=10)
                 return
-            if self.p.get('sim.direct_pursuit') and direction in ('left', 'right') and x > toe+radius+.04:
+            if distance > .30 and self.p.get('sim.direct_pursuit') and direction in ('left', 'right') and x > toe+radius+.04:
                 self.describe('simple_flank_walk', 'sidestep behind observed ball')
                 await self.walk(min(.14, abs(dy)), math.copysign(math.pi/2, dy))
                 return
             self.describe('simple_attack_orbit', f'{direction}; keep clearance from ball')
             await self.jump(direction, min(1., max(.35, max(abs(dx),abs(dy))/.04)))
             return
-        if abs(math.atan2(y, x)) > math.radians(45) and distance > .30:
+        if x <= 0 and distance > .30:
             await self.turn(math.atan2(y, x))
             return
         travel = math.hypot(dx, dy)
@@ -1360,9 +1537,41 @@ class SimpleFootball:
             return
         self.kickoff_pending = False
         self.placed_kickoff_started = True
+        self.toe_view_misses = 0
+        self.unverified_opening_jump = False
         self.remember_start_heading()
         self.kickoff_side = self.p['game.simple_football.kickoff_side']
-        self.attack_axis = self.kickoff_heading = yaw
+        self.describe('simple_start_goal', f'look ahead for opponent {self.enemy} goal')
+        view = await self.look(0, self.p['head.field_tilt'], goal_view=True)
+        if not self.g._same_plan(revision):
+            return
+        coloured = [part for part in (view or {}).get('parts', [])
+                    if part['kind'] == 'opening' and not part.get('inferred_from_white')
+                    and part['colour'] in ('yellow', 'blue')]
+        if (self.own == 'yellow' and view and view.get('confirmed') and len(coloured) == 1
+                and coloured[0]['colour'] == 'yellow' and len(coloured[0].get('feet_px', [])) == 2
+                and all(point[0] > 0 for point in coloured[0]['points'])):
+            self.p['match.own_goal'] = 1-self.p['match.own_goal']
+            self.own, self.enemy = self.enemy, self.own
+            self.g.odometry = GameOdometry(self.p, self.entry, yaw)
+            self.g.odometry.x = -.30*math.cos(self.g.odometry.home_heading)
+            self.g._position()
+            self.expected_gaze.targets.clear()
+            self.expected_post_side = None
+            self.field_ball = None
+            self.start_heading_pending = True
+            self.remember_start_heading()
+            self.remember_gaze(view)
+        openings = [part for part in (view or {}).get('parts', [])
+                    if part['kind'] == 'opening' and part['colour'] == self.enemy]
+        self.kickoff_heading = yaw
+        self.attack_axis = yaw
+        confirmed = bool(view and view.get('confirmed') and len(openings) == 1)
+        if confirmed:
+            a, b = openings[0]['points']
+            self.attack_axis = wrap(yaw + math.atan2(a[1]+b[1], a[0]+b[0]))
+        self.g.info['start_goal'] = dict(opponent=self.enemy, own=self.own, seen=confirmed)
+        self.g.s.log('game', 'INFO', f'Opening goal view: opponent={self.enemy} seen={confirmed}')
         toe = self.p['game.soft_kick.right.toe_x_mm']
         side = self.p['game.kick_offset_mm'] + self.p['game.soft_kick.right.outward_trim_mm']
         depth = (toe + self.p['game.soft_kick.right.forward_trim_mm'] + 20)/1000 + self.p['game.ball_diameter_m']/2
@@ -1372,9 +1581,16 @@ class SimpleFootball:
         dx = .30 - depth*math.cos(final) - side/1000*math.sin(final)
         dy = -depth*math.sin(final) + side/1000*math.cos(final)
         distance = max(.04, math.hypot(dx,dy)+self.p['game.simple_football.placed_approach_trim_mm']/1000)
-        self.describe('simple_placed_approach', f'centre kickoff arc {distance*1000:.0f}mm')
-        if not await self.g._move('game.walk', dict(kind='kickoff_arc', distance_m=distance,
-                course=math.atan2(dy,dx), invert=sign, yaw_offset=wrap(-yaw))) or not self.g._same_plan(revision):
+        course = math.atan2(dy, dx)
+        jump_pass = self.p.get('game.simple_football.opening_strike') == 'jump'
+        if jump_pass:
+            approach = dict(kind='placed_ride', invert=-sign, yaw_offset=wrap(-yaw))
+            self.describe('simple_placed_approach', 'simultaneous forward and lateral kickoff steps from 300mm')
+        else:
+            approach = dict(kind='kickoff_arc', distance_m=distance, course=course,
+                            invert=sign, finish_m=0., yaw_offset=wrap(-yaw))
+            self.describe('simple_placed_approach', f'centre kickoff arc {distance*1000:.0f}mm')
+        if not await self.g._move('game.walk', approach) or not self.g._same_plan(revision):
             return
         if not await self.g._move('motion.pose', {'name':'base_stand'}) or not self.g._same_plan(revision):
             return
@@ -1387,13 +1603,12 @@ class SimpleFootball:
             if not self.g._same_plan(revision):
                 return
             error = sign*wrap(target-yaw)
-            if error <= full_turn/2:
+            if error <= (math.radians(8) if jump_pass else full_turn/2):
                 break
             self.describe('simple_pass_heading', f'full {direction} jump; remaining {math.degrees(error):.1f}deg')
-            if not await self.jump(direction, 1.) or not self.g._same_plan(revision):
+            fraction = min(1., error/max(full_turn, .01)) if jump_pass else 1.
+            if not await self.jump(direction, fraction) or not self.g._same_plan(revision):
                 return
-        self.opening_jump_pending = True
-        self.opening_right_jumps_left = 0
         self.pending_toe_pass = (toe, side)
         await self.place_and_pass(revision)
 
@@ -1407,6 +1622,8 @@ class SimpleFootball:
         self.kickoff_pending = False
         self.remember_start_heading()
         self.placed_kickoff_started = True
+        self.toe_view_misses = 0
+        self.unverified_opening_jump = False
         self.attack_axis = self.kickoff_heading = yaw
         # Aim outside the goal mouth even from the centre of the small field.
         side_name = self.p['game.simple_football.kickoff_side']
@@ -1457,55 +1674,44 @@ class SimpleFootball:
         finally:
             self.placed_ball_pass = False
 
-    async def follow_kickoff(self, ball, centre, scene):
-        """One walking job from the kick to the ball's flank, clearing the centre circle."""
+    def kickoff_shot_position(self, ball, centre, yaw):
+        """Point behind the ball on the line from the opponent goal to the ball."""
         x, y = ball
-        distance = math.hypot(x, y)
-        if x <= 0 or distance < .12:
-            return
-        radius = self.p['field.geometry']['circle_diameter']/2
-        # At this instant the placed ball's previous position is the centre mark
-        # expressed in our body frame. No walking or body turn has intervened.
-        cx, cy = centre
-        bearing = math.atan2(y, x)
-        for side in (1, -1):
-            course = bearing + side*math.atan2(.19, distance)
-            c, sn = math.cos(course), math.sin(course)
-            along = cx*c + cy*sn
-            cross = cy*c - cx*sn
-            exit_distance = along + math.sqrt(max(0., (radius+.06)**2-cross**2))
-            travel = max(distance-.10, exit_distance)
-            if any(0 < ox*c+oy*sn < travel+.10 and abs(oy*c-ox*sn) < obstacle['radius']+.10
-                   for obstacle in scene.get('parts', []) if obstacle['kind'] == 'obstacle'
-                   for ox, oy in obstacle['points'][:1]):
-                continue
-            self.describe('simple_kickoff_chase', f'one walking job; ball {distance:.2f}m, travel {travel:.2f}m')
-            revision = self.g.revision
-            initial_yaw, _ = await self.g._imu()
-            if not self.g._same_plan(revision) or not await self.walk(travel, course):
-                return
-            if self.attack_axis is None:
-                return
-            # Face the opponent goal before looking down. The ball can now be
-            # beside the foot and outside a camera still pointing along the pass.
+        heading = math.atan2(y, x)
+        if self.attack_axis is not None:
             enemy = self.specs[1-self.p['match.own_goal']]
             goal_range = math.hypot(enemy['x'], enemy['y'])
-            attack = self.attack_axis-initial_yaw
-            heading = initial_yaw + math.atan2(cy+goal_range*math.sin(attack)-y,
-                                               cx+goal_range*math.cos(attack)-x)
-            self.describe('simple_chase_align', 'align body from IMU; reacquire the ball at the feet')
-            for _ in range(8):
-                yaw, _ = await self.g._imu()
-                if not self.g._same_plan(revision):
-                    return
-                error = wrap(heading-yaw)
-                if abs(error) < math.radians(8):
-                    break
-                if not await self.turn(error, tolerance=7):
-                    return
+            attack = self.attack_axis-yaw
+            heading = math.atan2(centre[1]+goal_range*math.sin(attack)-y,
+                                 centre[0]+goal_range*math.cos(attack)-x)
+        stand_off = min(.14, .35*math.hypot(x, y))
+        return x-stand_off*math.cos(heading), y-stand_off*math.sin(heading), heading
+
+    async def approach_visible_ball(self, ball, scene):
+        """Follow the outgoing ball for up to 40 cm before foot placement."""
+        x, y = ball
+        distance = math.hypot(x, y)
+        if distance <= .30:
+            self.ball_range = distance
             self.near = self.inspect_feet_first = True
-            self.goal_scan_needed = False
             return
+        bearing = math.atan2(y, x)
+        if abs(bearing) > math.radians(10):
+            self.describe('simple_face_ball', f'face observed ball {math.degrees(bearing):+.0f}deg')
+            await self.turn(bearing, tolerance=10)
+            return  # The next observation is in the new body frame.
+        travel = min(.40, distance-.26)
+        obstacles = list(scene.get('frame_obstacles', []))
+        obstacles.extend((part['points'][0], part['radius']) for part in scene.get('parts', [])
+                         if part['kind'] == 'obstacle')
+        if any(0 < ox < travel+.10 and abs(oy) < radius+.10 for (ox, oy), radius in obstacles):
+            self.describe('simple_pass_blocked', 'obstacle in forward ball corridor')
+            return
+        self.describe('simple_ball_forward', f'ball {distance:.2f}m; forward {travel:.2f}m')
+        if await self.walk(travel, 0.):
+            self.ball_range = max(.10, distance-travel)
+            self.near = self.inspect_feet_first = self.ball_range <= .30
+            self.goal_scan_needed = False
 
     async def finish_diagonal_alignment(self, revision, toe_mm, offset_mm):
         """Keep the pass heading while the same nearby ball is at the right foot."""
@@ -1542,19 +1748,30 @@ class SimpleFootball:
             self.pass_segments_left = 0
             odom = getattr(self.g, 'odometry', None)
             if odom:
-                cx, cy = self.pass_centre
-                self.search_track = BallRegion(odom.field_point((cx+.40, cy)), time.monotonic(),
-                                                   (0., 0.), odom.pose_revision, odom.path, 'kick_direction')
+                # The last toe position locates the centre circle, not the rolling ball.
+                # Without a new observation follow the forward strike in body coordinates.
+                yaw, _ = await self.g._imu()
+                if not self.g._same_plan(revision):
+                    return
+                tx, ty, _ = self.kickoff_shot_position((.40, 0.), self.pass_centre, yaw)
+                self.search_track = BallRegion(odom.field_point((tx, ty)), time.monotonic(),
+                                              (0., 0.), odom.pose_revision, odom.path, 'opening_direction')
                 await self.approach_ball_region()
             return
         if not 0 <= time.monotonic() - scene['received'] <= .5 or not self.g._same_plan(revision):
             return
         ball = scene.get('ball')
-        if ball and (ball[0] <= 0 or math.hypot(*ball) <= .20):
+        if ball:
             self.pass_segments_left = 0
-            self.inspect_feet_first = True
+            await self.approach_visible_ball(ball, scene)
             return
         course = math.atan2(ball[1], ball[0]) if ball else 0.
+        if not ball and self.attack_axis is not None:
+            yaw, _ = await self.g._imu()
+            if not self.g._same_plan(revision):
+                return
+            tx, ty, _ = self.kickoff_shot_position((.40, 0.), self.pass_centre, yaw)
+            course = math.atan2(ty, tx)
         radius = self.p['field.geometry']['circle_diameter'] / 2
         cx, cy = self.pass_centre
         obstacles = list(scene.get('frame_obstacles', []))
@@ -1585,6 +1802,10 @@ class SimpleFootball:
                 return
         self.describe('simple_pass_blocked', 'opponent blocks the pass corridor; recheck camera')
 
+    @staticmethod
+    def visual_strike_ready(foot):
+        return bool(foot and foot['aligned'] and -.16 <= foot['gap_ratio'] <= .40)
+
     def opening_ball_at_foot(self, scene, toe_mm, side_mm):
         x, y = scene['ball']
         gap = x - toe_mm/1000 - self.p['game.ball_diameter_m']/2
@@ -1594,11 +1815,13 @@ class SimpleFootball:
         in_range = -.012 <= gap <= .030
         if foot:
             aligned = foot['leg'] == 'right' and foot['aligned']
-            in_range = -.08 <= foot['gap_ratio'] <= .34
+            if foot['leg'] == 'right':
+                gap = foot['gap_ratio'] * self.p['game.ball_diameter_m']
+            in_range = self.visual_strike_ready(foot)
         return gap, lateral, aligned, in_range
 
     def jump_corridor_blocked(self, scene, direction, fraction=1.):
-        travel = abs(self.p[f'motion.jump_{direction}_mm'])*max(.1, min(1., fraction))/1000
+        travel = abs(self.p[f'motion.jump_{direction}_mm'])*self.jump_fraction(direction, fraction)/1000
         dx, dy = {'forward': (1,0), 'backward': (-1,0), 'left': (0,1), 'right': (0,-1)}[direction]
         for (ox, oy), radius in scene.get('frame_obstacles', []):
             along, across = ox*dx+oy*dy, oy*dx-ox*dy
@@ -1614,7 +1837,6 @@ class SimpleFootball:
 
     async def visual_opening_pass(self, revision):
         toe, side = self.pending_toe_pass
-        self.opening_jump_pending = False
         scene = await self.look(0, -2100)
         if not self.g._same_plan(revision):
             return
@@ -1653,7 +1875,7 @@ class SimpleFootball:
         self.g.s.log('game', 'INFO', f"Opening frame {scene.get('sequence')}: ball={x:.3f},{y:+.3f}m toe={foot['leg'] if foot else 'unconfirmed'} obstacles={len(scene.get('frame_obstacles', []))}")
         if foot:
             leg = foot['leg']
-            aligned = foot['aligned'] and -.08 <= foot['gap_ratio'] <= .40
+            aligned = self.visual_strike_ready(foot)
             reason = 'visible ball in toe window'
             dx, dy = self.visual_adjustment(foot)
         else:
@@ -1683,38 +1905,53 @@ class SimpleFootball:
         self.describe('visual_opening_jump', f'{direction} jump; recheck ball after landing')
         await self.jump(direction, 1., alignment=True)
 
+    async def adjust_opening_right_foot(self, scene, toe, side):
+        gap, lateral, aligned, in_range = self.opening_ball_at_foot(scene, toe, side)
+        foot = scene.get('foot') or {}
+        if foot and aligned and in_range:
+            return False
+        if foot.get('tips') and foot.get('ball_rect'):
+            x1, y1, x2, y2 = foot['ball_rect']
+            left, _, right = foot['tips'][1]
+            centre = (x1 + x2) / 2
+            if left <= centre <= right:
+                return False
+            lateral = ((left + right) / 2 - centre) * self.p['game.ball_diameter_m'] / max(1, y2-y1)
+            aligned = abs(lateral) < .010
+        else:
+            aligned = abs(lateral) <= .015
+        if aligned or abs(lateral) > .20 or not -.06 <= gap <= .20:
+            return False
+        direction = 'left' if lateral > 0 else 'right'
+        travel = self.p[f'motion.jump_{direction}_mm']
+        fraction = min(1., abs(lateral)*1000 / max(1., travel))
+        if not self.jump_corridor_blocked(scene, direction, fraction):
+            self.describe('simple_toe_align', f'{direction} towards right-foot lane; error={lateral*1000:+.0f}mm')
+            await self.jump(direction, fraction, alignment=True)
+        else:
+            self.describe('simple_pass_blocked', f'opponent blocks {direction} alignment')
+        return True
+
     async def place_and_pass(self, revision):
         if self.p.get('game.simple_football.opening_strike') == 'foot':
             return await self.visual_opening_pass(revision)
         toe_mm, side_mm = self.pending_toe_pass
-        if self.opening_jump_pending:
-            while True:
-                direction = 'right' if self.opening_right_jumps_left else 'forward'
-                scene = await self.g._call('detection', 'football.status')
-                if not self.g._same_plan(revision):
-                    return
-                if scene and 0 <= time.monotonic()-scene.get('received', 0) <= .5 and self.pass_jump_blocked(scene, direction):
-                    return
-                if direction == 'forward':
-                    break
-                self.describe('simple_pass_side_jump', f'right jump {4-self.opening_right_jumps_left}/3')
-                if not await self.jump('right', 1.) or not self.g._same_plan(revision):
-                    return
-                self.opening_right_jumps_left -= 1
-            self.opening_jump_pending = False
-            self.pending_toe_pass = None
-            self.describe('simple_placed_pass', 'fixed opening forward jump')
-            if await self.strike(dict(leg='right', soft=True, power=38, offset=0), default_jump=True) and self.g._same_plan(revision):
-                self.kick_check = (None, None, toe_mm, side_mm)
-            return
         self.describe('simple_toe_check', 'check the ball against the calibrated foot position')
-        scene = await self.look(0, -2100)
+        scene = await self.look(0, -2100, wait_ball=True)
         if not self.g._same_plan(revision):
             return
         if not scene or not scene.get('ball') or not 0 <= time.monotonic()-scene.get('received',0) <= .5:
+            self.toe_view_misses += 1
+            if self.toe_view_misses <= 2:
+                self.describe('simple_toe_check', 'hold downward view for a fresh ball detection')
+                return
             self.pending_toe_pass = None
             self.placed_kickoff_started = False
             await self.approach_ball_region()
+            return
+        self.toe_view_misses = 0
+        self.unverified_opening_jump = False
+        if await self.adjust_opening_right_foot(scene, toe_mm, side_mm):
             return
         x, y = scene['ball']
         gap, lateral, aligned, in_range = self.opening_ball_at_foot(scene, toe_mm, side_mm)
@@ -1735,28 +1972,89 @@ class SimpleFootball:
             self.kick_check = (scene.get('kick_view'), (x,y), toe_mm, side_mm)
             self.describe('simple_kickoff_verify', 'verify ball against pitch markings after the forward jump')
 
+    async def follow_opening_clearance(self, scene):
+        self.kick_check = self.placed_ball_reference = None
+        self.opening_touch_required = False
+        self.pass_segments_left = 0
+        self.landing_pan = self.turn_ball = None
+        travel = .30
+        obstacles = list(scene.get('frame_obstacles', []))
+        obstacles.extend((p['points'][0], p['radius']) for p in scene.get('parts', [])
+                         if p['kind'] == 'obstacle')
+        if any(0 < x < travel+.10 and abs(y) < radius+.10 for (x, y), radius in obstacles):
+            self.describe('simple_pass_blocked', 'opponent in forward walking path')
+            return
+        self.describe('simple_ball_forward', 'walk 30 cm straight after opening clearance')
+        await self.move('game.walk', dict(kind='opening_follow_steps', distance_m=travel))
+        self.inspect_feet_first = True
+
     async def check_opening_kick(self, revision):
         from roki_ng.detection.kick_feedback import kick_result
         before, point, toe, side = self.kick_check
-        scene = await self.look(0, -2100, wait_ball=True)
+        jump_pass = self.p.get('game.simple_football.opening_strike') == 'jump'
+        # After a blind repeat the ball may have rolled beyond the toe camera.
+        tilt = -1500 if jump_pass and self.unverified_opening_jump else -2100
+        scene = await self.look(0, tilt, wait_ball=not jump_pass or self.unverified_opening_jump)
         if not self.g._same_plan(revision):
             return
+        if jump_pass and not self.unverified_opening_jump and not (scene and scene.get('ball')):
+            if self.pass_jump_blocked(scene or {}, 'forward'):
+                return
+            # A successful kick sends the ball out of the toe view. Check ahead
+            # before issuing another jump when there is already a ball to chase.
+            scene = await self.look(0, -1500, wait_ball=False)
+            if not self.g._same_plan(revision):
+                return
+        if jump_pass and not (scene and scene.get('ball') and scene.get('confirmed')
+                              and 0 <= time.monotonic()-scene.get('received', 0) <= .5):
+            if not self.unverified_opening_jump:
+                if self.pass_jump_blocked(scene or {}, 'forward'):
+                    return
+                self.describe('simple_pass_retry', 'ball unconfirmed at landing; repeat forward jump once')
+                if await self.jump('forward', 1.) and self.g._same_plan(revision):
+                    self.unverified_opening_jump = True
+                return
+            self.describe('simple_kick_unconfirmed', 'await ball in forward camera before pursuing')
+            # Keep the opening active; command completion alone cannot release pursuit.
+            # Check the toe view as well when the forward view missed the ball.
+            scene = await self.look(0, -2100, wait_ball=True)
+            if not self.g._same_plan(revision) or not scene or not scene.get('ball') or not scene.get('confirmed') or not 0 <= time.monotonic()-scene.get('received', 0) <= .5:
+                return
         if not scene or not scene.get('confirmed') or not 0 <= time.monotonic()-scene.get('received', 0) <= .5:
             self.describe('simple_kick_unconfirmed', 'no usable image; search along attempted pass')
             self.kick_check = None
             self.placed_ball_reference = point or (toe/1000 + self.p['game.ball_diameter_m']/2, -side/1000)
             return
+        shift = kick_result(before, scene.get('kick_view')) if scene.get('ball') else None
         if scene.get('ball'):
             gap, lateral, aligned, in_range = self.opening_ball_at_foot(scene, toe, side)
             radius = self.p['game.ball_diameter_m']/2
             reach = self.p['motion.jump_forward_mm']/1000
             reachable = -radius <= gap <= reach + radius and abs(lateral) <= radius + .030
             self.g.s.log('game', 'INFO', f'After opening jump: gap={gap*1000:.0f}mm lateral={lateral*1000:+.0f}mm reachable={reachable}')
+            if (jump_pass and scene['ball'][0] > 0 and not (aligned and in_range)
+                    and (math.hypot(*scene['ball']) > .24 or (shift is not None and shift >= .75))):
+                await self.follow_opening_clearance(scene)
+                return
+            if jump_pass and await self.adjust_opening_right_foot(scene, toe, side):
+                return
             if (aligned and in_range) or reachable:
+                if jump_pass:
+                    if self.pass_jump_blocked(scene, 'forward'):
+                        return
+                    self.describe('simple_pass_retry', 'ball still in reach; repeat forward jump')
+                    if await self.strike(dict(leg='right', soft=True, power=38, offset=0), default_jump=True) and self.g._same_plan(revision):
+                        self.kick_check = (scene.get('kick_view'), tuple(scene['ball']), toe, side)
+                    return
                 self.kick_check = None
                 self.pending_toe_pass = (toe, side)
                 self.describe('simple_pass_retry', 'ball still at right toe; repeat forward pass jump')
                 return
+        if jump_pass:
+            # A fresh near ball still belongs to the opening, including after a lateral miss.
+            self.kick_check = None
+            self.pending_toe_pass = (toe, side)
+            return
         if point is None:
             if not scene.get('confirmed') or not 0 <= time.monotonic()-scene.get('received', 0) <= .5:
                 return
@@ -1767,14 +2065,14 @@ class SimpleFootball:
             self.pass_check_after = time.monotonic()
             self.pass_search_index = 0
             return
-        shift = kick_result(before,scene.get('kick_view')) if scene.get('ball') else None
         if shift is not None and shift <= .35:
             self.kick_check = None
             self.pending_toe_pass = (toe,side)
             self.describe('simple_kick_missed', f'ball stayed on the same marking ({shift:.2f} diameters); align again')
             return
         if shift is not None and shift >= .75:
-            self.describe('simple_kick_moved', f'ball moved {shift:.2f} diameters against pitch markings')
+            await self.follow_opening_clearance(scene)
+            return
         else:
             self.describe('simple_kick_unconfirmed', 'displacement uncertain; reacquire the ball')
             if not scene.get('confirmed'):
@@ -1849,7 +2147,7 @@ class SimpleFootball:
                 reason = 'track observed ball after opening kick' if ball else 'ball left view after completed pass'
                 self.describe('simple_open_play', reason)
                 if ball:
-                    await self.follow_kickoff(ball, centre, scene)
+                    await self.approach_visible_ball(ball, scene)
                     return
                 self.pass_centre = centre
                 self.pass_segments_left = 3
@@ -1867,17 +2165,28 @@ class SimpleFootball:
                 await self.search_field(odom)
             return
         # Moving opponents require a new visual check even on kickoff.
-        scan_goals = not self.opening_touch_required and self.near and self.goal_scan_needed and time.monotonic()-self.last_goal_scan >= 2.
-        if self.landing_pan is not None:
+        scan_goals = not self.opening_touch_required and not self.orbit_face_ball and self.near and self.goal_scan_needed and time.monotonic()-self.last_goal_scan >= 2.
+        if self.landing_pan is not None or (self.close_ball_tilt is not None and self.attack_axis is not None):
             scan_goals = False
+        rechecked = self.check_shot_view
+        self.check_shot_view = False
+        if (scan_goals or rechecked) and not self.danger:
+            heading = self.attack_heading if time.monotonic()-self.attack_seen_at < 5 else None
+            if heading is None:
+                heading = self.attack_axis
+            if heading is None:
+                heading = self.remembered_goal_heading()
+            yaw, fallen = await self.g._imu()
+            if not self.g._same_plan(revision):
+                return
+            if fallen or heading is None or abs(wrap(heading-yaw)) > math.radians(15):
+                scan_goals = rechecked = False
         if scan_goals:
             self.last_goal_scan = time.monotonic()
             self.goal_scan_needed = False
         self.g.s.log('game', 'INFO', 'Simple observation: '+(
             'scan goals' if scan_goals else 'ball only; defer goal scan'))
         self.g.info.pop('kick_setup', None)
-        rechecked = self.check_shot_view
-        self.check_shot_view = False
         if rechecked:
             self.goal_views.clear()
             ball, goals = await self.observe(goals=True, final_aim=True)
@@ -1895,6 +2204,9 @@ class SimpleFootball:
                 return
             self.ball_refresh_after = None
         if ball is None:
+            if self.close_ball_tilt is not None and self.close_view_misses:
+                self.describe('simple_ball_recheck', 'hold head steady for the next ball frame')
+                return
             if self.near and await self.follow_hidden_ball(self.last_scene):
                 return
             if self.approach_glance_after != math.inf:
@@ -1909,7 +2221,7 @@ class SimpleFootball:
                 self.near, self.jumps, self.leg_sign = False, 0, None
                 self.fine_heading_attempts = 0
                 return
-            self.orbit_face_ball = False
+            # Preserve the pending orbit turn across a missed camera frame.
             # Centre was just inspected. Search both sides at the ball tilt
             # before spending a body turn; inspect the last known side first.
             tilt = self.ball_tilt()
@@ -1950,7 +2262,7 @@ class SimpleFootball:
                     self.empty_sectors = self.field_sector = 0
                     self.field_sector_heading = None
                     self.log_search_found(pan, tilt, scene)
-                    if not self.opening_touch_required and self.attack_axis is not None:
+                    if not self.opening_touch_required and (self.entry == 'in_play' or self.attack_axis is not None):
                         self.last_scene = scene
                         await self.attack_after_pass(scene['ball'], assemble_goals(scene.get('parts', []), self.specs))
                         return
@@ -1988,7 +2300,7 @@ class SimpleFootball:
                 return
             if self.near and self.empty_sectors == 1 and not self.opening_touch_required:
                 self.inspect_feet_first = True
-                await self.jump('backward', 1.)
+                self.describe('simple_ball_recheck', 'recheck underfoot after losing the ball')
                 return
             odom = getattr(self.g, 'odometry', None)
             if self.empty_sectors >= 2 and not self.opening_touch_required:
@@ -2019,7 +2331,7 @@ class SimpleFootball:
 
         self.empty_sectors = self.field_sector = 0
         self.field_sector_heading = None
-        if (self.placed_kickoff_started or self.attack_axis is not None) and not self.opening_touch_required:
+        if (self.entry == 'in_play' or self.placed_kickoff_started or self.attack_axis is not None) and not self.opening_touch_required:
             await self.attack_after_pass(ball, goals, rechecked=rechecked)
             return
 
@@ -2046,9 +2358,15 @@ class SimpleFootball:
         self.ball_range = distance
         if not self.near:
             self.aligned_radius = self.displaced_frame = None
+        observation = self.last_scene or {}
+        foot = observation.get('foot')
+        if not (foot and not self.danger and
+                0 <= time.monotonic()-observation.get('ball_received', observation.get('received', 0)) < .5):
+            foot = None
+        visual_ready = self.visual_strike_ready(foot)
         # Rotation alone preserves range. Recheck a large outward change from
         # the striking foot while stationary before reusing any shot geometry.
-        if (self.aligned_radius is not None and
+        if (not visual_ready and self.aligned_radius is not None and
                 distance - self.aligned_radius > self.p['game.ball_diameter_m']):
             frame = (self.last_scene or {}).get('ball_sequence')
             self.goal_scan_needed = False
@@ -2067,12 +2385,6 @@ class SimpleFootball:
         self.displaced_frame = None
         if distance <= self.fine_radius:
             self.approach_glance_after = None
-        observation = self.last_scene or {}
-        foot = observation.get('foot')
-        if not (foot and not self.danger and distance < .24 and
-                0 <= time.monotonic()-observation.get('ball_received', observation.get('received', 0)) < .5):
-            foot = None
-        visual_ready = bool(foot and foot['aligned'] and -.05 <= foot['gap_ratio'] <= .40)
         if visual_ready:
             self.near = True
         if self.near and distance > self.fine_radius and not visual_ready:
@@ -2155,7 +2467,9 @@ class SimpleFootball:
         self.remembered_shot = False
         if self.leg_sign is None:
             self.leg_sign = -1 if y < 0 else 1
-        if self.near:
+        if visual_ready:
+            self.leg_sign = 1 if foot['leg'] == 'left' else -1
+        elif self.near:
             self.consider_leg_switch(y*1000, (self.last_scene or {}).get('ball_sequence'))
         front = x*1000-self.p['game.kick_distance_mm']
         side = y*1000-self.leg_sign*self.p['game.kick_offset_mm']
@@ -2204,7 +2518,7 @@ class SimpleFootball:
                 # The measured toe gap is useful for placing the last step.
                 # At contact, a partly occluded ball has an imprecise range.
                 if foot:
-                    in_reach = x >= .08 and foot['leg'] == leg and visual_ready
+                    in_reach = foot['leg'] == leg and visual_ready
                 elif toe_gap is not None:
                     in_reach = (x >= .08 and round(toe_gap, 6) <= 30.
                                 and abs(dy) <= .45*self.p['game.ball_diameter_m'])
@@ -2217,7 +2531,7 @@ class SimpleFootball:
                 if foot:
                     setup['visual_gap_ratio'] = foot['gap_ratio']
                 self.g.info['kick_setup'] = setup
-                if not self.kickoff_heading_done and distance > .20 and abs(pass_course) > math.radians(8):
+                if not visual_ready and not self.kickoff_heading_done and distance > .20 and abs(pass_course) > math.radians(8):
                     self.describe('simple_pass_heading', 'face diagonal before placing foot')
                     self.turn_ball = (course, distance, yaw)
                     self.kickoff_heading_done = await self.turn(
@@ -2404,7 +2718,7 @@ class SimpleFootball:
             self.aligned_radius = self.displaced_frame = None
         # Rotation alone preserves range. Recheck a large outward change from
         # the striking foot while stationary before reusing any shot geometry.
-        if (self.aligned_radius is not None and
+        if (not visual_ready and self.aligned_radius is not None and
                 distance - self.aligned_radius > self.p['game.ball_diameter_m']):
             frame = (self.last_scene or {}).get('ball_sequence')
             self.goal_scan_needed = False

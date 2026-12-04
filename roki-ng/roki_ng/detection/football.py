@@ -65,10 +65,31 @@ def toe_tips(image):
         if .045*w <= b-a <= .12*w:
             tips.append([round(.32*w)+int(a), top+int(np.median(profile[a:b])),
                          round(.32*w)+int(b)])
+    if len(tips) == 2:
+        left, right = tips
+        if .08*w < right[0]-left[0] < .20*w and abs(left[1]-right[1]) < .035*h:
+            return tips
+
+    # On the physical robot the toes can protrude just above the lower body
+    # panel. Follow its curved outline to measure each local protrusion.
+    top = round(.67*h)
+    x0 = round(.32*w)
+    value = image[top:round(.875*h), x0:round(.68*w)].max(axis=2)
+    dark = value < 65
+    profile = np.where(dark.any(axis=0), dark.argmax(axis=0), len(dark))
+    line = profile[None, :].astype(np.float32)
+    baseline = cv2.morphologyEx(line, cv2.MORPH_CLOSE, np.ones((1, round(.11*w)), np.uint8))
+    raised = (baseline-line >= .010*h).astype(np.uint8)
+    raised = cv2.morphologyEx(raised, cv2.MORPH_CLOSE, np.ones((1, max(1, w//100)), np.uint8))
+    edges = np.flatnonzero(np.diff(np.pad(raised[0], (1, 1))))
+    tips = [[x0+a, top+int(np.median(profile[a:b])), x0+b] for a,b in zip(edges[::2],edges[1::2])
+            if 0 < a < b < len(profile) and .045*w <= b-a <= .12*w]
+    tips = [[int(v) for v in tip] for tip in tips]
     if len(tips) != 2:
         return None
     left, right = tips
-    if not (.08*w < right[0]-left[0] < .20*w and abs(left[1]-right[1]) < .035*h):
+    if not (left[2] < w/2 < right[2] and .035*w < right[0]-left[2] < .18*w
+            and abs(left[1]-right[1]) < .035*h):
         return None
     return tips
 
@@ -93,11 +114,11 @@ def _supported_uprights(raw, labels, turf, stats=None):
     import numpy as np
     shafts = raw.copy()
     if stats is not None:
-        for i, (x, y, w, h, _) in enumerate(stats[1:], 1):
-            if w >= h and h >= 45:
-                # The upper bar can be thicker than the morphology kernel close up.
-                band = np.s_[y:y+h//4, x:x+w]
-                shafts[band][labels[band] == i] = 0
+        for i in np.flatnonzero((stats[1:, 2] >= stats[1:, 3]) & (stats[1:, 3] >= 45))+1:
+            x, y, w, h, _ = stats[i]
+            # The upper bar can be thicker than the morphology kernel close up.
+            band = np.s_[y:y+h//4, x:x+w]
+            shafts[band][labels[band] == i] = 0
     strokes = cv2.morphologyEx(shafts, cv2.MORPH_OPEN, np.ones((17, 3), np.uint8),
                                borderType=cv2.BORDER_CONSTANT, borderValue=0)
     _, ids, stats, _ = cv2.connectedComponentsWithStats(strokes)
@@ -481,6 +502,37 @@ def measured_uprights(raw, image, turf, projector, q, geometry, spec):
     return posts
 
 
+def framed_goal_bases(raw, stats, turf):
+    """Find a taped frame with two shafts and both crossbars above the turf."""
+    import numpy as np
+    for x, y, w, h, area in stats[1:]:
+        if min(w, h) < 36 or not .65*h <= w <= 2.5*h or area < 2*(w+h):
+            continue
+        band = max(4, round(.13*h))
+        side = max(4, round(.14*w))
+        # Bottom tape can end short of the uprights at the white pipe elbows.
+        roi = raw[y:min(len(raw), y+h+band), x:x+w] != 0
+        centre = roi[:, side:-side]
+        shafts = roi[h//4:3*h//4]
+        if (centre[h//4:3*h//4].mean() > .25 or
+                min(shafts[:, :side].any(axis=1).mean(),
+                    shafts[:, -side:].any(axis=1).mean()) < .80):
+            continue
+        if centre[:2*band].any(axis=0).mean() < .75:
+            continue
+        bottom = centre[h-band:]
+        if not bottom.size or bottom.any(axis=0).mean() < .70:
+            continue
+        v = int(y+h-band+np.argmax(bottom.sum(axis=1)))
+        grass = turf[v+2:v+band+12, x+side:x+w-side]
+        if not grass.size or grass.mean() < .40:
+            continue
+        cols = roi[2*h//3:h].sum(axis=0)
+        left = int(x+np.argmax(cols[:side]))
+        right = int(x+w-side+np.argmax(cols[-side:]))
+        yield (left, v), (right, v), [int(x), int(y), int(x+w), int(max(y+h,v+1))]
+
+
 def goal_parts(image, p, projector, q, geometry, *, bearing_only=False, colours=None, feet_only=False):
     """Colour regions for steering; two image-side boundaries for a strike.
 
@@ -672,6 +724,10 @@ def goal_parts(image, p, projector, q, geometry, *, bearing_only=False, colours=
             overlap = min(a[3], b[3])-max(a[1], b[1])
             if b[0]-a[2] >= 20 and overlap >= .4*min(a[3]-a[1], b[3]-b[1]):
                 opening(af, bf, [a[0], min(a[1], b[1]), b[2], max(a[3], b[3])])
+        if colour == 'yellow' and not bearing_only and not any(
+                part['colour'] == colour and part['kind'] == 'opening' for part in parts):
+            for left, right, rect in framed_goal_bases(raw, stats, turf):
+                opening(left, right, rect)
         if recover and colour != 'white' and not any(part['colour']==colour and part['kind']=='opening' for part in parts):
             spec = next((p[f'field.goal.{i}'] for i in (0,1) if p[f'field.goal.{i}']['colour']==colour), None)
             if spec and stats[1:,4].max(initial=0) > raw.size*.08:
@@ -800,7 +856,8 @@ class SceneTracker:
                 and foot['aligned'] == prior['aligned']
                 and abs(foot['gap_ratio']-prior['gap_ratio']) < .15):
             foot = None
-        self.current = scene | {'frame_obstacles': [
+        self.current = scene | {'toe_ball_sample': ball if scene.get('foot') else None,
+                                'toe_sample': scene.get('foot'), 'frame_obstacles': [
             (part['points'][0], part['radius']) for part in scene['parts'] if part['kind'] == 'obstacle'
         ], 'foot': foot, 'ball': confirmed_ball, 'roll_m_s': roll, 'parts': parts, 'confirmed': bool(valid)}
         return self.current
@@ -812,7 +869,7 @@ def render_scene(image, scene, note, specs=(), own_colour=None, decision=None, c
     output = image.copy()
     for index, candidate in enumerate(candidates):
         x, y, right, bottom = candidate['rect']
-        selected = index == 0 and scene and scene.get('ball')
+        selected = scene and scene.get('ball') and candidate['rect'] == scene.get('ball_rect')
         colour = (0, 220, 0) if selected else (160, 160, 160)
         cv2.rectangle(output, (x, y), (right, bottom), colour, 3 if selected else 1)
         cv2.putText(output, 'target ball' if selected else 'ball candidate', (x, max(16, y-3)),

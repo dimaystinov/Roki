@@ -9,18 +9,9 @@ import time
 import msgpack
 from PySide6.QtCore import QObject, QSocketNotifier, QThread, QTimer, Qt, Signal, Slot
 
+from operator_gui.packet import envelope
+
 LIMIT = 1400
-
-
-def envelope(kind, op, body, ident):
-    packet = dict(kind=kind)
-    if body is not None and body != {} and not (kind == 'response' and body == {'result': {}}):
-        packet['body'] = body
-    if kind in ('hello', 'welcome', 'request', 'response'):
-        packet['id'] = ident
-    if kind in ('request', 'event', 'sample'):
-        packet['op'] = op
-    return packet
 
 
 def decode(data):

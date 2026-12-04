@@ -1193,6 +1193,7 @@ class SimRobot(FakeRobot):
         fps = 5 if name == "detection" else 15
         launch = (
             "appsrc name=source is-live=true format=time do-timestamp=true "
+            "max-buffers=2 max-bytes=0 leaky-type=downstream "
             f"caps=video/x-raw,format=BGR,width=800,height=650,framerate={fps}/1 "
             "! videoconvert ! x264enc tune=zerolatency speed-preset=ultrafast "
             "bitrate=2000 key-int-max=15 ! h264parse "

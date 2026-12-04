@@ -32,6 +32,14 @@ class GroundProjection:
         self._ray_cache = {}
         self._coarse_mx=self.mx[::4,::4].copy()
         self._coarse_my=self.my[::4,::4].copy()
+        # Index the same coarse samples in sensor coordinates. A 3x3 tile
+        # neighbourhood contains every sample within one tile of the query.
+        mx, my = self._coarse_mx.ravel(), self._coarse_my.ravel()
+        keep = np.flatnonzero((mx >= -32) & (mx < 1632) & (my >= -32) & (my < 1344))
+        tile = ((my[keep]//32).astype(int)+1)*52 + (mx[keep]//32).astype(int)+1
+        order = np.argsort(tile, kind='stable')
+        self._tile_samples = keep[order]
+        self._tile_offsets = np.r_[0, np.cumsum(np.bincount(tile, minlength=52*43))]
         row,col=np.indices((720,720),dtype=np.float32)
         self.ground=np.stack((4-(row+.5)/180,2-(col+.5)/180,np.full_like(row,-height)),axis=-1)
 
@@ -74,8 +82,18 @@ class GroundProjection:
         return ray
 
     def _calibrated_ray(self,px,py):
-        distance=(self._coarse_mx-2*px)**2+(self._coarse_my-2*py)**2
-        row,col=np.unravel_index(np.argmin(distance),distance.shape)
+        tile = (int(2*py)//32+1)*52 + int(2*px)//32+1
+        offsets = self._tile_offsets
+        samples = np.concatenate([self._tile_samples[offsets[tile+d-1]:offsets[tile+d+2]]
+                                  for d in (-52, 0, 52)])
+        if samples.size:
+            distance = (self._coarse_mx.ravel()[samples]-2*px)**2 + (self._coarse_my.ravel()[samples]-2*py)**2
+            best = distance.min()
+        if samples.size and best < 32**2:
+            index = samples[distance == best].min()  # Match row-major tie breaking.
+        else:
+            index = np.argmin((self._coarse_mx-2*px)**2+(self._coarse_my-2*py)**2)
+        row,col=np.unravel_index(index,self._coarse_mx.shape)
         y0,x0=max(0,row*4-5),max(0,col*4-5)
         local=(self.mx[y0:row*4+6,x0:col*4+6]-2*px)**2+(self.my[y0:row*4+6,x0:col*4+6]-2*py)**2
         dy,dx=np.unravel_index(np.argmin(local),local.shape)

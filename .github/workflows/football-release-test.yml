@@ -1,0 +1,43 @@
+name: Verify Roki Football Windows release
+on:
+  push:
+    branches: [codex/football-1.0.0-verification]
+    paths: [.github/workflows/football-release-test.yml]
+permissions:
+  contents: write
+jobs:
+  verify:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [Auto, Manual]
+    timeout-minutes: 12
+    steps:
+      - name: Fetch and verify exact draft release asset
+        shell: pwsh
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          curl.exe -fsSL --retry 3 -H "Authorization: Bearer $env:TOKEN" -H "Accept: application/octet-stream" -o game.zip https://api.github.com/repos/dimaystinov/Roki/releases/assets/833103596
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          if ((Get-FileHash game.zip).Hash -ne 'f1e5eed2725c054cbfc646e03850292ba0dd184ec53db3eec3d8e0d6cbb1b1b0') { throw 'Unexpected release archive' }
+          tar -xf game.zip
+          if ($LASTEXITCODE -ne 0) { throw 'Extraction failed' }
+      - name: Run shipped EXE and verify physical movement
+        shell: pwsh
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          $bin = Resolve-Path "Roki Football/Roki Football $env:MODE.exe"
+          $p = Start-Process $bin --smoke -PassThru
+          $until = (Get-Date).AddMinutes(6)
+          do {
+            Start-Sleep 2
+            $log = Get-ChildItem "$env:LOCALAPPDATA/RokiFootball/game-*.log" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($log -and (Select-String -Quiet -Path $log -Pattern 'Traceback|Fatal Python error')) { break }
+          } until ($p.HasExited -or (Get-Date) -ge $until)
+          if ($log) { Get-Content $log }
+          if (!$p.HasExited -or $p.ExitCode -ne 0) { throw 'EXE failed or timed out' }
+          if (!(Select-String -Quiet -Path $log -Pattern "^PASS $env:MODE")) { throw 'Missing result' }
+          if ($env:MODE -eq 'Manual' -and !(Select-String -Quiet -Path $log -Pattern 'foot_contact=True')) { throw 'Missing striking foot contact' }

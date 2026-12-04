@@ -113,8 +113,12 @@ class MotionLibrary:
             elif kind == "around":
                 orders = legacy.around(p, args["distance_m"], args["course"],
                                        args["initial_heading"], args["kick_heading"], ball)
+            elif kind == "post_turn_advance":
+                orders = legacy.post_turn_advance()
+            elif kind == "placed_ride":
+                orders = legacy.placed_ride(p, args["invert"])
             elif kind == "kickoff_arc":
-                orders = legacy.kickoff_arc(p, args["distance_m"], args.get("course", 0.), args["invert"])
+                orders = legacy.kickoff_arc(p, args["distance_m"], args.get("course", 0.), args["invert"], args.get("finish_m", 0.))
             elif kind == "kickoff":
                 orders = legacy.kickoff(p, args["invert"], ball)
             else:
