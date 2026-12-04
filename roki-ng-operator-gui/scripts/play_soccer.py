@@ -2,11 +2,19 @@
 import argparse
 import asyncio
 import math
+import os
+import subprocess
 import sys
 from pathlib import Path
 
 # The Windows embedded interpreter deliberately starts with an isolated path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+if sys.platform == "win32" and os.environ.get("ROKI_SOFTWARE_GL") == "1":
+    import ctypes
+    mesa = Path(sys.executable).parent / "mesa"
+    dll_path = os.add_dll_directory(str(mesa))
+    software_gl = ctypes.WinDLL(str(mesa / "opengl32.dll"))
+
 import glfw
 import mujoco
 from sim_roki2 import GameAdapter, SETTINGS, SimpleFootball, World, load_settings, sim_parameters
@@ -137,6 +145,12 @@ async def run(mode, smoke):
     try:
         window = glfw.create_window(1000, 720, "Roki Football | " + mode, None, None)
         if not window:
+            if sys.platform == "win32" and os.environ.get("ROKI_SOFTWARE_GL") != "1":
+                print("Retrying with bundled software OpenGL", flush=True)
+                result = subprocess.run([sys.executable, "-I", "-B", *sys.argv],
+                                        env={**os.environ, "ROKI_SOFTWARE_GL": "1",
+                                             "GALLIUM_DRIVER": "llvmpipe"})
+                raise SystemExit(result.returncode)
             raise RuntimeError("Could not create an OpenGL window")
         glfw.make_context_current(window)
         glfw.swap_interval(1)
