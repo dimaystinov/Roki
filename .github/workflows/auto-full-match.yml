@@ -1,0 +1,40 @@
+name: Record full release Auto match
+on:
+  push:
+    branches: [codex/football-auto-match-1]
+permissions:
+  contents: read
+jobs:
+  match:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/match-observer
+          persist-credentials: false
+      - name: Play the released Auto and record until the final whistle or goal
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 3 https://github.com/dimaystinov/Roki/releases/download/football-1.0.0/Roki-Football-Windows-x64.zip -o game.zip
+          if ((Get-FileHash game.zip).Hash -ne 'f1e5eed2725c054cbfc646e03850292ba0dd184ec53db3eec3d8e0d6cbb1b1b0') { throw 'Archive hash mismatch' }
+          tar -xf game.zip
+          $site = 'Roki Football/runtime/Lib/site-packages'
+          Copy-Item .github/match-observer/match_observer.py $site
+          Set-Content "$site/match_observer.pth" 'import match_observer' -Encoding ascii
+          $env:MATCH_OUTPUT = (New-Item -ItemType Directory evidence).FullName
+          $p = Start-Process (Resolve-Path 'Roki Football/Roki Football Auto.exe') -PassThru
+          $until = (Get-Date).AddMinutes(52)
+          do {
+            Start-Sleep 10
+            $log = Get-ChildItem "$env:LOCALAPPDATA/RokiFootball/game-*.log" | Select-Object -First 1
+            if ($log -and (Select-String -Quiet -Path $log -Pattern 'Traceback|Fatal Python error')) { break }
+            if (Test-Path evidence/match.csv) { Get-Content evidence/match.csv -Tail 1 }
+          } until ($p.HasExited -or (Get-Date) -ge $until)
+          if ($log) { Copy-Item $log evidence/game.log; Get-Content $log -Tail 10 }
+          if (!(Test-Path evidence/finished.txt) -or !$p.HasExited -or $p.ExitCode -ne 0) { throw 'Match did not finish normally' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: auto-full-match
+          path: evidence/
