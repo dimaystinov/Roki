@@ -6,7 +6,7 @@ from copy import deepcopy
 
 import msgpack
 
-from operator_gui.transport import envelope
+from operator_gui.packet import envelope
 
 
 def video_output(name):

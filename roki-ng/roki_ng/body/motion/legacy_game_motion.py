@@ -67,6 +67,33 @@ def omni(p, distance_mm, direction, heading, *, one_off=True, soft_touch=False, 
         yield Cycle(current, side, heading, i, total+(not one_off), right)
 
 
+def pursuit_steps(p, distance_mm):
+    """Use the opening's forward ramp, extending its cruising stride for longer runs."""
+    _, stride, _, _ = yields(p)
+    opening = [order.step for order in placed_ride(p, -1)]
+    peak = max(opening)
+    middle = opening.index(peak)
+    budget = distance_mm*64/stride
+    extra = max(0, math.ceil((budget-sum(opening))/peak))
+    steps = opening[:middle] + [peak]*bounded(extra) + opening[middle:]
+    # Shorten the cruise by removing middle cycles, keeping the entry and exit.
+    while len(steps) > 2 and sum(steps)-max(steps) >= budget:
+        steps.pop(steps.index(max(steps)))
+    scale = budget/sum(steps)
+    return [step*scale for step in steps]
+
+
+def pursuit(p, distance_m, course, heading):
+    forward = distance_m*1000*math.cos(course)
+    steps = pursuit_steps(p, forward)
+    _, stride, right_yield, left_yield = yields(p)
+    right = course <= 0
+    side_yield = right_yield if right else left_yield
+    for index, step in enumerate(steps):
+        side = step*stride/64*abs(math.tan(course))*20/side_yield
+        yield Cycle(step, side, heading, index, len(steps), right)
+
+
 def live_ball_cycle(p, observed, target_x, target_y, index, total, right, heading):
     if observed is None:
         return None
@@ -78,8 +105,12 @@ def live_ball_cycle(p, observed, target_x, target_y, index, total, right, headin
     # Align sideways before closing the last centimetres, without stepping
     # backwards merely because the ball is wide of the striking foot.
     advance = max(0., dx-max(0., abs(dy)-.020)) if dx > 0 else dx
-    limit = min(30., .35*p['walk.max_step_mm'])
-    step = clip(advance*1000*64/stride*.70, limit)*min(1., (index+1)/3)
+    if advance > 0:
+        opening = [o.step for o in placed_ride(p, -1)]
+        peak_index = opening.index(max(opening))
+        step = min(advance*1000*64/stride, opening[min(index, peak_index)])
+    else:
+        step = clip(advance*1000*64/stride*.70, min(30., .35*p['walk.max_step_mm']))*min(1., (index+1)/3)
     side = clip(dy*400*(-1 if right else 1), 16.)
     return Cycle(step, side, heading, index, total, right=right)
 
@@ -213,7 +244,7 @@ def around(p, distance, course, initial_heading, kick_heading, ball):
         yield Cycle(step, 15, reference+i*increment, i, total, right)
 
 
-def kickoff_arc(p, chord_m, course, direction):
+def kickoff_arc(p, chord_m, course, direction, finish_m=0.):
     """Scaled kick_off_ride: turn onto the tangent and sweep 60° while advancing."""
     half = math.radians(30)
     tangent = course - direction*half
@@ -221,10 +252,64 @@ def kickoff_arc(p, chord_m, course, direction):
     for i in range(entry):
         yield Cycle(0, 0, tangent*(i+1)/entry, i, entry+1)
     arc_mm = chord_m*1000*half/math.sin(half)
-    for cycle in omni(p, arc_mm, 0., 0.):
-        fraction = (cycle.index+.5)/cycle.total
+    cycles = list(omni(p, arc_mm + finish_m*1000, 0., 0.))
+    if finish_m:
+        # One gait, one deceleration. Keep the exit tangent for the last steps.
+        arc_orders = sum(c.step for c in cycles)*arc_mm/(arc_mm+finish_m*1000)
+    travelled = 0.
+    for cycle in cycles:
+        fraction = (min(1., (travelled+.5*cycle.step)/arc_orders) if finish_m
+                    else (cycle.index+.5)/cycle.total)
         yield Cycle(cycle.step, 0., tangent + direction*2*half*fraction,
                     cycle.index, cycle.total, cycle.right)
+        travelled += cycle.step
+
+
+def opening_follow_steps(p, distance_m=0.):
+    maximum = p['walk.max_step_mm']
+    count, step = 5, maximum
+    if distance_m:
+        first, regular = forward_yields(p)
+        if min(first, regular, maximum, distance_m) <= 0:
+            raise Fault('configuration', 'Positive forward walking calibration required')
+        demand = distance_m * 1000 * 64
+        count = bounded(1 + max(0, math.ceil((demand / maximum - first) / regular)))
+        step = demand / (first + (count-1)*regular)
+    for index in range(count):
+        yield Cycle(step, 0., 0., index, count)
+
+
+def post_turn_advance():
+    """Five straight gait cycles, with a smooth entry and finish."""
+    steps = (10., 20., 30., 20., 10.)
+    for i, step in enumerate(steps):
+        yield Cycle(step, 0., 0., i, len(steps))
+
+
+def placed_ride(p, invert):
+    """Walk one diagonal from the first stride through the last."""
+    _, stride, right_yield, left_yield = yields(p)
+    right = invert < 0
+    side_yield = right_yield if right else left_yield
+    if side_yield <= 0:
+        raise Fault('configuration', 'Placed ride requires positive sideways calibration')
+    offset = 85.
+    diagonal_angle = math.radians(6.)
+    gap = p['game.soft_kick.right.toe_x_mm'] + 500*p['game.ball_diameter_m']
+    travel = math.hypot(300., offset)-gap + p['game.simple_football.placed_approach_trim_mm']
+    forward_cycles = bounded(max(2, math.ceil(1.5*travel*64/(30*stride))))
+    travel *= (forward_cycles+2)/forward_cycles
+    forward_mm = 1.15 * travel * math.cos(diagonal_angle) + 35.
+    lateral_mm = .70 * (offset + travel * math.sin(diagonal_angle))
+    total = bounded(max(forward_cycles+2, math.ceil(1.5*lateral_mm/side_yield)))
+    previous = 0.
+    for i in range(total):
+        u = (i+1)/total
+        progress = u*u*(3-2*u)
+        share = progress-previous
+        previous = progress
+        yield Cycle(share*forward_mm*64/stride, share*lateral_mm*20/side_yield,
+                    0., i, total, right)
 
 
 def kickoff(p, invert, ball):
@@ -237,6 +322,11 @@ def kickoff(p, invert, ball):
     # ``omni`` uses the calibrated run yields, so 200 is a requested physical
     # distance in millimetres rather than an arbitrary cycle count.
     yield from omni(p, 200., 0., 0.)
+    yield from kick_off_ride(p, invert, ball)
+
+
+def kick_off_ride(p, invert, ball, chord_m=.55):
+    """Original turn, curved strides and exit, scaled to the placed-ball distance."""
     _, stride, _, _ = yields(p)
     angle = math.radians(30)
     count = math.ceil(angle/.2)
@@ -245,7 +335,7 @@ def kickoff(p, invert, ball):
     delta = -2*angle
     count = math.ceil(abs(delta/.2))
     increment = delta/count
-    radius = .55/2/math.sin(angle)
+    radius = chord_m/2/math.sin(angle)
     step = radius*abs(increment)*1000*64/stride*1.1
     count -= 2
     for i in range(count):
@@ -254,7 +344,7 @@ def kickoff(p, invert, ball):
         if i == count-2: current = step-(step-30)/3
         yield Cycle(current, 0, (angle+increment*i)*invert, i+1, count+2)
     accelerate = 30-step > 22
-    count = bounded(math.ceil(abs(.6*1000/stride))+int(accelerate)+1)
+    count = bounded(math.ceil(abs(.6*(chord_m/.55)*1000/stride))+int(accelerate)+1)
     for i in range(count):
         current = 30
         if accelerate:

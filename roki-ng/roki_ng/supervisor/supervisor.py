@@ -626,7 +626,7 @@ class Supervisor:
                     "capture_backends": ["libcamera-iceoryx2"],
                     "detectors": ["colour_blobs", "ball"],
                     "localisation": {"mode": "stationary_correction", "motion_pose": True},
-                    "game": {"strategies": ["FIRA_penalty_Goalkeeper", "forward", "ball_kick_test", "simple_football", "danger_football", "simple_goalkeeper"], "entries": ["center", "left", "right"]},
+                    "game": {"strategies": ["simple_penalty", "FIRA_penalty_Goalkeeper", "forward", "ball_kick_test", "simple_football", "danger_football", "simple_goalkeeper"], "entries": ["center", "left", "right"]},
                     "future": ["osd", "servo-parameters"],
                     "hardware_slots": False, "simulated": bool(self.config.get("simulate"))}
         if op == "system.status":

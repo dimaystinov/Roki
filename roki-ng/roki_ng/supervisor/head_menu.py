@@ -176,7 +176,8 @@ class HeadMenu:
             if self.game_active:
                 self.pickup_mode = False
                 self.pickup_state = None
-                self.say('Danger football started' if result['role'] == 'danger_football' else
+                self.say('Penalty attack started' if result['role'] == 'simple_penalty' else
+                         'Danger football started' if result['role'] == 'danger_football' else
                          'Simple goalkeeper started' if result['role'] == 'simple_goalkeeper' else
                          'Simple football started' if result['role'] == 'simple_football' else
                          'Ball kick test started' if result['role'] == 'ball_kick_test' else
@@ -279,7 +280,8 @@ class HeadMenu:
             await self.release()
         finally:
             self.finishing = False
-        role = ('Danger football' if status.get('role') == 'danger_football' else
+        role = ('Penalty attack' if status.get('role') == 'simple_penalty' else
+                'Danger football' if status.get('role') == 'danger_football' else
                 'Simple goalkeeper' if status.get('role') == 'simple_goalkeeper' else
                 'Simple football' if status.get('role') == 'simple_football' else
                 'Ball kick test' if status.get('role') == 'ball_kick_test' else
@@ -368,11 +370,12 @@ class HeadButtons:
         self.bank = layout()
         self.choice = None
         self.modern = False
+        self.pending_football = None
 
     def event(self, event):
         from .soccer_buttons import label
         if event.type != 1 or event.code not in (183, 185, 186):
-            return  # BTN2 belongs exclusively to the independent reload service.
+            return
         code = event.code
         if event.value == 0:
             self.held.discard(code)
@@ -390,6 +393,12 @@ class HeadButtons:
                 self.modern = True
                 self.menu.say(self.menu.selected.label)
             elif choice.op:
+                if choice.op == "game.start" and choice.args.get("strategy") == "simple_football":
+                    if self.pending_football is not choice:
+                        self.pending_football = choice
+                        self.menu.say("Press three to start Simple football")
+                        return
+                    self.pending_football = None
                 self.menu.cancel_requested = False
                 self.menu.action = asyncio.create_task(self.menu._start(choice))
             else:
@@ -403,7 +412,11 @@ class HeadButtons:
         if self.modern or self.menu.pickup_mode:
             self.menu.press({183: "left", 185: "ok", 186: "right"}[code])
             return
-        options = self.bank[1].get(code, ())
+        if self.pending_football is not None and code == 185:
+            options = (self.pending_football,)
+        else:
+            self.pending_football = None
+            options = self.bank[1].get(code, ())
         if not options or self.hold_tasks or self.menu.game_active or self.menu.job:
             return
         self.choice = options[0]
@@ -443,6 +456,7 @@ class HeadButtons:
                         if event.type == ecodes.EV_SYN and event.code == ecodes.SYN_REPORT:
                             for task in self.hold_tasks.values(): task.cancel()
                             self.hold_tasks.clear()
+                            self.pending_football = None
                             self.held = set(self.device.active_keys())
                             dropped = False
                     else:
@@ -453,6 +467,7 @@ class HeadButtons:
                 await asyncio.sleep(1)
 
     def close(self):
+        self.pending_football = None
         for task in self.hold_tasks.values(): task.cancel()
         self.hold_tasks.clear()
         if self.device:

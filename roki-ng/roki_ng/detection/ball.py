@@ -146,6 +146,11 @@ def ball_candidates(image, parameters, projector, quaternion, camera_height=None
     return found
 
 
+def nearest_projected_ball(projected):
+    """Choose the closest valid ground projection in robot coordinates."""
+    return min(projected, key=lambda item: math.hypot(*item[1]), default=None)
+
+
 class BallTracker:
     """Select the nearest candidate and reject stale or out-of-order observations."""
     def __init__(self):
@@ -378,14 +383,16 @@ class BallObservation:
                 if geometry is not None:
                     # Use exactly the same blob centre as the normal detector.
                     # A separate projection avoids transferring its old floor-height scale.
-                    selected = candidates[0] if candidates else None
-                    point = None
-                    if selected:
-                        pixel = selected['center_px']
+                    projected = []
+                    for candidate in candidates:
                         try:
-                            point = plane_point(projector, pixel, imu[2:6], geometry, parameters['game.ball_diameter_m']/2)
+                            pos = plane_point(projector, candidate['center_px'], imu[2:6], geometry,
+                                              parameters['game.ball_diameter_m']/2)
                         except ValueError:
-                            pass
+                            continue
+                        projected.append((candidate, pos))
+                    match = nearest_projected_ball(projected)
+                    selected, point = match if match else (None, None)
                     foot = tips = None
                     if pose['pan'] == 0 and pose['tilt'] == -2100:
                         from roki_ng.detection.football import ball_at_foot, toe_tips
@@ -394,12 +401,13 @@ class BallObservation:
                             foot = ball_at_foot(image, selected['rect'], tips=tips)
                     parts = goal_parts(image, parameters, projector, imu[2:6], geometry,
                                        bearing_only=pose.get('goal_bearing_only', False), colours=colours,
-                                       feet_only=pose.get('kick_feedback', False) and pose['tilt'] == -2100)
+                                       feet_only=pose.get('kick_feedback', False) or pose.get('ball_search', False))
                     for part in parts:
                         part.update(frame_sequence=header[0], sensor_timestamp_ns=header[1],
                                     pan=pose['pan'], tilt=pose['tilt'], parameter_revision=revision)
                     scene = dict(pose_id=pose['pose_id'], sequence=header[0], stamp=header[1], parameter_revision=revision,
-                                 received=received, ball=point, foot=foot, toe_tips=tips, parts=parts, height_m=geometry['height'],
+                                 received=received, ball=point, ball_rect=selected['rect'] if selected else None,
+                                 foot=foot, toe_tips=tips, parts=parts, height_m=geometry['height'],
                                  ball_radius=parameters['game.ball_diameter_m']/2)
                     if point and pose.get('kick_feedback'):
                         from roki_ng.detection.kick_feedback import kick_view

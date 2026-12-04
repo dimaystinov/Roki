@@ -9,6 +9,7 @@ from roki_ng.body.body_imu import quaternion_yaw
 from roki_ng.body.motion.odometry import GameOdometry
 from roki_ng.supervisor.game.goalkeeper import ball_in_body
 from roki_ng.supervisor.game.legacy_strategy import OriginalStrategy
+from roki_ng.supervisor.game.penalty import PenaltyFootball, run_penalty
 from roki_ng.supervisor.game.ball_kick_test import run_ball_kick_test
 from roki_ng.body.recovery import body_position
 from roki_ng.wire import Fault
@@ -113,20 +114,26 @@ class Goalkeeper(OriginalStrategy):
                                            else not self.paused and not self.pickup_requested)
 
     async def start(self, session, args, *, job_id=None):
-        if set(args) - {'strategy', 'entry', 'delay_seconds', 'kick_direction'}:
+        if set(args) - {'strategy', 'entry', 'delay_seconds', 'kick_direction', 'wait_full_delay'}:
             raise Fault('invalid_argument', 'Unknown game settings')
-        role = choice(args, 'strategy', None, ('FIRA_penalty_Goalkeeper', 'forward', 'ball_kick_test', 'simple_football', 'danger_football', 'simple_goalkeeper'))
+        role = choice(args, 'strategy', None, ('simple_penalty', 'FIRA_penalty_Goalkeeper', 'forward', 'ball_kick_test', 'simple_football', 'danger_football', 'simple_goalkeeper'))
         if role != 'danger_football' and 'kick_direction' in args:
             raise Fault('invalid_argument', 'Kick direction is only available in Danger football')
         kick_direction = choice(args, 'kick_direction', 'straight', ('straight', 'left', 'right', 'kickoff_left'))
-        entry = choice(args, 'entry', 'center', ('center', 'left', 'right')) if role in ('forward', 'simple_football', 'danger_football') else ('center' if role == 'ball_kick_test' else 'goalkeeper')
+        entries = ('center', 'left', 'right', 'in_play') if role == 'simple_football' else ('center', 'left', 'right')
+        entry = choice(args, 'entry', 'center', entries) if role in ('forward', 'simple_football', 'danger_football') else ('in_play' if role == 'simple_penalty' else 'center' if role == 'ball_kick_test' else 'goalkeeper')
         if role not in ('forward', 'simple_football', 'danger_football') and 'entry' in args:
             raise Fault('invalid_argument', 'This strategy has no entry')
         delay = number(args, 'delay_seconds', 0, 0, 30, True)
+        wait_full_delay = boolean(args, 'wait_full_delay', False)
+        if wait_full_delay and (role != 'simple_football' or delay == 0):
+            raise Fault('invalid_argument', 'Fixed wait requires delayed Simple football')
         from roki_ng.supervisor.game.simple_football import SimpleFootball
         from roki_ng.supervisor.game.simple_goalkeeper import SimpleGoalkeeper
         simple = (SimpleFootball(self, copy.deepcopy(self.s.params.values), entry, delay, danger=role == 'danger_football')
                   if role in ('simple_football', 'danger_football') else None)
+        if role == 'simple_penalty':
+            simple = PenaltyFootball(self, copy.deepcopy(self.s.params.values), entry, delay)
         if role == 'simple_goalkeeper':
             simple = SimpleGoalkeeper(self, copy.deepcopy(self.s.params.values), entry, delay)
         if role == 'danger_football':
@@ -174,7 +181,7 @@ class Goalkeeper(OriginalStrategy):
                 self.info['kick_direction'] = kick_direction
             self._invalidate_observation()
             self.s.mode = 'GAME'
-            self.task = asyncio.create_task(self._run(copy.deepcopy(self.s.params.values), role, entry, delay))
+            self.task = asyncio.create_task(self._run(copy.deepcopy(self.s.params.values), role, entry, delay, wait_full_delay))
             return self.state()
         finally:
             self.starting = False
@@ -505,6 +512,8 @@ class Goalkeeper(OriginalStrategy):
             self.simple.remember_start_heading()
         if self.odometry is None and (self.simple is None or self.info.get('role') in ('simple_football', 'simple_goalkeeper')):
             self.odometry = GameOdometry(parameters, entry, yaw)
+            if entry == 'in_play':
+                self.odometry.uncertain('unknown entry pose')
             if self.simple is not None and entry == 'center' and self.simple.kickoff_pending:
                 self.odometry.x = -.30*math.cos(self.odometry.home_heading)
             self._position()
@@ -662,6 +671,19 @@ class Goalkeeper(OriginalStrategy):
             self.visual_retry_at = time.monotonic()+5
             self.s.log('game', 'WARNING', f'Visual correction skipped: {exc}')
 
+    async def _start_penalty_detection(self, parameters):
+        revision = self.revision
+        deadline = time.monotonic() + 12
+        while self._same_plan(revision):
+            try:
+                return await self._start_detection(parameters)
+            except Fault as exc:
+                if exc.code != 'camera_not_ready' or time.monotonic() >= deadline:
+                    raise
+                self.info.update(phase='penalty_wait_camera', reason=str(exc))
+                await asyncio.sleep(.2)
+        return False
+
     async def _start_detection(self, parameters):
         if not parameters.get('game.use_visual_localisation', True) and 'localisation' in self.s.workers:
             try:
@@ -695,10 +717,10 @@ class Goalkeeper(OriginalStrategy):
         self._invalidate_observation()
         return self._same_plan(revision)
 
-    async def _run(self, parameters, role, entry, delay):
+    async def _run(self, parameters, role, entry, delay, wait_full_delay=False):
         detection_started = detection_ready = False
         self.vision_retry_at = 0.
-        if role in ('ball_kick_test', 'simple_football', 'danger_football', 'simple_goalkeeper'):
+        if role in ('simple_penalty', 'ball_kick_test', 'simple_football', 'danger_football', 'simple_goalkeeper'):
             # Per-run override only. Never modify the persisted game settings.
             parameters = parameters | {'game.use_visual_localisation': False}
         kickoff = role == 'forward' and entry == 'center' and not delay and parameters['game.forward.kick_off_ride']
@@ -712,7 +734,7 @@ class Goalkeeper(OriginalStrategy):
                 if self.paused:
                     await asyncio.sleep(.05)
                     continue
-                if role != 'simple_football' and time.monotonic() < delay_until:
+                if (role != 'simple_football' or wait_full_delay) and time.monotonic() < delay_until:
                     self.info.update(state='waiting', phase='start_later')
                     await asyncio.sleep(.05)
                     continue
@@ -723,7 +745,8 @@ class Goalkeeper(OriginalStrategy):
                     if (not detection_ready or self.vision_retry_at) and time.monotonic() >= self.vision_retry_at:
                         detection_started = True
                         try:
-                            detection_ready = await self._start_detection(parameters)
+                            detection_ready = await (self._start_penalty_detection(parameters)
+                                                    if role == 'simple_penalty' else self._start_detection(parameters))
                         except Fault as exc:
                             if role != 'simple_football' or exc.code not in (
                                     'camera_fault', 'camera_not_ready', 'camera_missing', 'camera_config',
@@ -755,6 +778,11 @@ class Goalkeeper(OriginalStrategy):
                         continue
                     if role in ('simple_football', 'danger_football', 'simple_goalkeeper'):
                         await self.simple.step()
+                    elif role == 'simple_penalty':
+                        completed = await run_penalty(self.simple)
+                        state = 'completed' if completed else 'failed'
+                        self.info.update(state=state, phase=state, reason='kick_completed' if completed else 'penalty_interrupted')
+                        break
                     elif role == 'ball_kick_test':
                         try:
                             completed = await asyncio.wait_for(run_ball_kick_test(self, parameters, entry), 120.)
@@ -775,9 +803,9 @@ class Goalkeeper(OriginalStrategy):
                         self.simple.forget_goal(str(exc))
                     if self.simple and (self.simple.deadline is not None or self.motion_inflight):
                         self.simple.cancel_special(str(exc))
-                    if role == 'ball_kick_test':
+                    if role in ('ball_kick_test', 'simple_penalty'):
                         self.info.update(state='failed', phase='failed', reason=str(exc)[:180])
-                        self.s.log('game', 'WARNING', f'Ball kick test ended: {exc}')
+                        self.s.log('game', 'WARNING', f'{role} ended: {exc}')
                         break
                     if self._allowed():
                         self.info.update(state='reconnecting', phase='reconnecting', recovery='waiting', reason=str(exc)[:180])

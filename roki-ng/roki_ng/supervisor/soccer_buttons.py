@@ -28,7 +28,11 @@ def layout():
                    (), (Item("Own blue goal", op="menu.own_goal", args={"colour": "blue"}),))
     kick = groups("Kick test", middle=(test("Regular", "kick_test", mode="regular"),
                   start("Ball approach and kick", "ball_kick_test")))
-    return groups("Choose role", (football,), (goals,), (run, jumps, kick, test("Get up test", "get_up_test")))
+    immediate = start("Start simple football", "simple_football", entry="center", delay_seconds=0)
+    delayed = start("Wait thirty seconds", "simple_football", entry="center", delay_seconds=30, wait_full_delay=True)
+    penalty = start("Simple football penalty", "simple_penalty")
+    return "Choose role", {183: (football, goals), 185: (immediate, delayed),
+                           186: (penalty, run, jumps, kick, test("Get up test", "get_up_test"))}
 
 
 

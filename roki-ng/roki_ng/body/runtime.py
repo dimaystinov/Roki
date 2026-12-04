@@ -80,6 +80,18 @@ class Body:
         self.sent_targets = {}
         self.target_times = {}
         self.body_servos = BodyServos(self.model)
+        self.jump_arm_pose = []
+        arm_path = Path('/var/lib/roki-ng/jump-arms.json')
+        if self.backend.NAME == 'roki2' and not self.simulated and arm_path.exists():
+            from roki_ng.body.motion.slots import decode
+            try:
+                frame, = decode(json.loads(arm_path.read_text()), self.model)
+                targets = frame[1]
+                if {(v.Id, v.Sio) for v in targets} != {(j, b) for j in range(1, 5) for b in (1, 2)}:
+                    raise ValueError('expected eight arm joints')
+                self.jump_arm_pose = targets
+            except (OSError, ValueError, TypeError, Fault) as exc:
+                self.log('WARNING', f'Jump arm calibration unavailable: {exc}')
         self.servo_watch = False
         self.body_imu = BodyImu()
         self.head_settled_at = float('inf')
@@ -407,12 +419,16 @@ class Body:
             keep_crouch = boolean(args, 'keep_crouch', False)
             if self.pose != 'base_stand' and not (keep_crouch and self.pose == 'crouch'):
                 raise Fault('invalid_state', 'Game walking requires a prepared stance')
-            kind = choice(args, 'kind', None, ('omni', 'approach', 'around', 'verify', 'kickoff', 'kickoff_arc'))
+            kind = choice(args, 'kind', None, ('omni', 'pursuit', 'approach', 'around', 'verify', 'kickoff', 'kickoff_arc', 'placed_ride', 'post_turn_advance', 'opening_follow_steps'))
             options = {key: number(args, key, default, low, high) for key, default, low, high in (
                 ('distance_m', 0., -4., 4.), ('course', 0., -math.pi, math.pi),
                 ('heading', 0., -math.pi, math.pi), ('initial_heading', 0., -math.pi, math.pi),
                 ('yaw_offset', 0., -math.pi, math.pi), ('kick_heading', 0., -math.pi, math.pi),
                 ('x_m', 0., -4., 4.), ('y_m', 0., -4., 4.))}
+            if kind == 'pursuit' and (options['distance_m'] <= 0 or abs(options['course']) > math.radians(30)):
+                raise Fault('invalid_argument', 'Forward pursuit needs positive distance and a forward course')
+            if kind == 'kickoff_arc':
+                options['finish_m'] = number(args, 'finish_m', 0., 0., .15)
             options['trim_cycles'] = number(args, 'trim_cycles', 0, 0, 2, True)
             options['soft_touch'] = boolean(args, 'soft_touch', False)
             options['keep_crouch'] = keep_crouch
@@ -518,8 +534,10 @@ class Body:
         ident = getattr(self, 'request_job_id', None) or -next_id()
         if getattr(self, 'football_arms', False) and op in (
                 'motion.pose', 'motion.kick', 'game.head', 'game.walk', 'game.jump'):
-            if op != "game.head":
-                self.jump_arms_lowered = op == "game.jump"
+            if op == "game.jump":
+                self.jump_arms_lowered = True
+            elif op in ("game.walk", "motion.kick"):
+                self.jump_arms_lowered = False
             plan = self._guard_football_arms(plan, lowered=getattr(self, "jump_arms_lowered", False))
         self.active, self.plan = ident, iter(plan)
         self.segment_active = False
@@ -537,13 +555,23 @@ class Body:
 
     def _guard_football_arms(self, plan, *, lowered=False):
         from roki_ng.body.motion.gait import WALK_CLAVICLE_RAD, WALK_ELBOW_RAD
-        angles = [0.] * 21
         if lowered:
-            # Straight elbows with a small shoulder offset keep the landing balanced.
-            angles[9], angles[20] = .30, -.30
-        else:
-            angles[6], angles[17] = WALK_ELBOW_RAD, -WALK_ELBOW_RAD
-            angles[9], angles[20] = -WALK_CLAVICLE_RAD, WALK_CLAVICLE_RAD
+            if any(self.sent_targets.get((v.Id, v.Sio)) != v.Data for v in self.jump_arm_pose):
+                yield 'servo', self.jump_arm_pose, 15, 14
+                yield 'drain',
+            for command in plan:
+                if command[0] == 'servo':
+                    _, values, frames, pause = command
+                    values = [v for v in values if v.Id not in (1, 2, 3, 4, 11, 14)]
+                    if not values:
+                        yield 'sleep', pause * self.parameters['motion.frame_ms'] / 1000
+                        continue
+                    command = ('servo', values, frames, pause)
+                yield command
+            return
+        angles = [0.] * 21
+        angles[6], angles[17] = WALK_ELBOW_RAD, -WALK_ELBOW_RAD
+        angles[9], angles[20] = -WALK_CLAVICLE_RAD, WALK_CLAVICLE_RAD
         targets = {(v.Id, v.Sio): v.Data for v in
                    self.model.mapping.targets(self.model, angles, scale=1698)
                    if 1 <= v.Id <= 4}
@@ -1171,13 +1199,17 @@ class Body:
             return None
         p, a = self.parameters, options
         recipes = {
+            'pursuit': lambda: legacy.pursuit(p, a['distance_m'], a['course'], a['heading']),
             'omni': lambda: legacy.omni(p, a['distance_m']*1000, a['course'], a['heading'], soft_touch=a.get('soft_touch', False), trim_cycles=a.get('trim_cycles', 0)),
             'approach': lambda: legacy.approach(p, a['distance_m'], a['heading'], ball,
                                                  stop_x_m=a.get('stop_x_m'),
                                                  target_y_m=a.get('target_y_m'), live_approach=a.get('live_approach', False)),
             'verify': lambda: legacy.verify(p, a['heading'], ball),
             'around': lambda: legacy.around(p, a['distance_m'], a['course'], a['initial_heading'], a['kick_heading'], ball),
-            'kickoff_arc': lambda: legacy.kickoff_arc(p, a['distance_m'], a['course'], a['invert']),
+            'post_turn_advance': legacy.post_turn_advance,
+            'opening_follow_steps': lambda: legacy.opening_follow_steps(p, a.get('distance_m', 0.)),
+            'placed_ride': lambda: legacy.placed_ride(p, a['invert']),
+            'kickoff_arc': lambda: legacy.kickoff_arc(p, a['distance_m'], a['course'], a['invert'], a.get('finish_m', 0.)),
             'kickoff': lambda: legacy.kickoff(p, a['invert'], ball),
         }
         prepared, completed, last = False, 0, None
@@ -1219,7 +1251,7 @@ class Body:
                     break
             yaw = quaternion_yaw(quaternion)
             field_yaw = wrap(yaw+a['yaw_offset'])
-            if kind == 'approach':
+            if kind in ('approach', 'post_turn_advance', 'opening_follow_steps'):
                 # Heading is latched after crouching, as in manual heading_hold.
                 # The supervisor handles bearing changes between straight segments.
                 if approach_heading is None:
