@@ -19,9 +19,9 @@ jobs:
         env:
           TOKEN: ${{ github.token }}
         run: |
-          curl.exe -fsSL --retry 3 -H "Authorization: Bearer $env:TOKEN" -H "Accept: application/octet-stream" -o game.zip https://api.github.com/repos/dimaystinov/Roki/releases/assets/833095321
+          curl.exe -fsSL --retry 3 -H "Authorization: Bearer $env:TOKEN" -H "Accept: application/octet-stream" -o game.zip https://api.github.com/repos/dimaystinov/Roki/releases/assets/833103596
           if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
-          if ((Get-FileHash game.zip).Hash -ne 'ea8fa74fd862df276d535afafa696cf7d9a2256236fd953da41b5b7c2f98c8f3') { throw 'Unexpected release archive' }
+          if ((Get-FileHash game.zip).Hash -ne 'f1e5eed2725c054cbfc646e03850292ba0dd184ec53db3eec3d8e0d6cbb1b1b0') { throw 'Unexpected release archive' }
           tar -xf game.zip
           if ($LASTEXITCODE -ne 0) { throw 'Extraction failed' }
       - name: Run shipped EXE and verify physical movement

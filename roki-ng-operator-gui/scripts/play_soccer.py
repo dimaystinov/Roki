@@ -148,6 +148,7 @@ async def run(mode, smoke):
             if sys.platform == "win32" and os.environ.get("ROKI_SOFTWARE_GL") != "1":
                 print("Retrying with bundled software OpenGL", flush=True)
                 result = subprocess.run([sys.executable, "-I", "-B", *sys.argv],
+                                        stdout=sys.stdout, stderr=sys.stderr,
                                         env={**os.environ, "ROKI_SOFTWARE_GL": "1",
                                              "GALLIUM_DRIVER": "llvmpipe"})
                 raise SystemExit(result.returncode)
