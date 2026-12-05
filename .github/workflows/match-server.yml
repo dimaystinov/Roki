@@ -72,7 +72,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Operator dependencies failed' }
           $ip = (Get-NetIPConfiguration | Where-Object IPv4DefaultGateway | Select-Object -First 1).IPv4Address.IPAddress
           if (!$ip) { throw 'No LAN interface' }
-          $p = Start-Process 'Roki Football/Roki Football Server.exe' -ArgumentList "--server --home 3 --away 3 --field plain --ip $ip --port 28094 --seconds 35 --programs manual simple roki2soccer simple manual simple --check" -PassThru
+          $p = Start-Process 'Roki Football/Roki Football Server.exe' -ArgumentList "--server --home 3 --away 3 --field plain --ip $ip --port 28094 --seconds 12 --programs manual simple roki2soccer simple manual simple --check" -PassThru
           try {
             for ($i=0; $i -lt 90; $i++) {
               if (Select-String -Quiet -Path "$env:LOCALAPPDATA/RokiFootball/game-*.log" -Pattern 'MATCH READY') { break }

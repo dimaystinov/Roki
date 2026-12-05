@@ -100,7 +100,8 @@ def setup(mode="auto"):
         try:
             proc = subprocess.Popen([sys.executable,"-I","-B",str(Path(__file__).with_name("arena_player.py")),
                                      "--home",str(home),"--away",str(away),"--field",FIELDS[field.get()],
-                                     "--ip",host.get(),"--port",base.get(),"--programs",*players])
+                                     "--ip",host.get(),"--port",base.get(),"--programs",*players],
+                                    stdout=sys.stdout, stderr=sys.stderr)
         except OSError as exc:
             root.deiconify()
             messagebox.showerror("Матч",str(exc))
