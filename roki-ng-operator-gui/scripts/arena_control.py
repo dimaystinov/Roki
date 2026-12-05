@@ -163,7 +163,10 @@ class PlayerPort(asyncio.DatagramProtocol):
         if op == "motion.head":
             pan, tilt = self.game.world.head_targets
             self.game.world.command_head(number(b,"pan",pan,-2666,2666,True), number(b,"tilt",tilt,-2600,950,True))
-            return dict(head=dict(zip(("pan","tilt"),self.game.world.head_targets)))
+            return dict(target=dict(zip(("pan","tilt"),self.game.world.head_targets)))
+        if op == "motion.jump":
+            direction = choice(b,"direction",None,("left","right","forward","backward","turn_left","turn_right"))
+            return self.begin("game.jump",dict(direction=direction,fraction=number(b,"fraction",1.,.01,1.)))
         if op == "motion.kick":
             return self.begin(op,dict(leg=choice(b,"leg","right",("left","right")),power=number(b,"power",80,1,100,True),offset=0))
         if op == "motion.get_up":

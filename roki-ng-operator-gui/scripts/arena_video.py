@@ -14,7 +14,7 @@ class HeadStream:
     def __init__(self, world):
         self.world = world
         self.output = self.track = self.ssrc = None
-        self.next_frame = 0.
+        self.next_frame = self.next_sim_frame = 0.
         self.frames = 0
         self.error = ""
 
@@ -56,7 +56,7 @@ class HeadStream:
                 self.track.options = {"preset":"ultrafast", "tune":"zerolatency",
                                       "x264-params":"repeat-headers=1:keyint=10:scenecut=0"}
                 self.output.start_encoding()
-                self.next_frame, self.frames, self.error = 0., 0, ""
+                self.next_frame, self.next_sim_frame, self.frames, self.error = 0., 0., 0, ""
             except Exception as exc:
                 self.close()
                 raise Fault("not_ready", str(exc)) from exc
@@ -68,9 +68,10 @@ class HeadStream:
 
     def tick(self):
         now = time.monotonic()
-        if not self.output or now < self.next_frame:
+        if not self.output or now < self.next_frame or self.world.data.time < self.next_sim_frame:
             return
         self.next_frame = now + .1
+        self.next_sim_frame = self.world.data.time + .1
         try:
             frame = av.VideoFrame.from_ndarray(self.world.render(), format="bgr24")
             frame.pts, frame.time_base = self.frames, Fraction(1,10)

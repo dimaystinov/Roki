@@ -32,6 +32,9 @@ def wait(condition, desc, timeout=30):
 
 
 try:
+    for s in sessions:
+        s.diagnostic.connect(lambda level,text: print(level,text,flush=True))
+        s.failed.connect(lambda op,text,ctx: print("FPV",op,text,flush=True))
     for s, offset in zip(sessions,(0,4)):
         s.connect_to(ip,base+offset)
     wait(lambda: all(s.connected for s in sessions),"two independent FPV connections")
@@ -58,7 +61,12 @@ try:
     wait(lambda: time.monotonic()-stamp>.6,"forward drive held")
     controls[0].hold("forward",False)
     controls[1].kick("right",80)
-    wait(lambda: controls[1].job.get("status")=="completed","second player's right-foot kick completed",90)
+    def kick_completed():
+        control = controls[1]
+        if control.job.get("status") in ("failed","cancelled") or not sessions[1].connected or control.error:
+            raise RuntimeError(f"Kick interrupted: {control.job} {control.error} {sessions[1].phase}")
+        return control.job.get("status") == "completed"
+    wait(kick_completed,"second player's right-foot kick completed",180)
 finally:
     video.close()
     for s in sessions:

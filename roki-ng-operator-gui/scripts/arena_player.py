@@ -50,6 +50,8 @@ async def play(window, args):
     pending = None
     restart = False
     status = ""
+    next_draw = 0.
+    software_gl = os.environ.get("ROKI_SOFTWARE_GL") == "1"
     def key(_, value, scancode, event, mods):
         nonlocal pending, restart, selected
         if event != glfw.PRESS:
@@ -96,6 +98,10 @@ async def play(window, args):
                 print("FINISH", arena.data.time, [(w.prefix, type(s).__name__, g.info["phase"], w.x, w.y)
                                                   for w,g,s,_ in arena.players], flush=True)
                 break
+            if software_gl and not finished() and arena.data.time < next_draw:
+                await asyncio.sleep(.001)
+                continue
+            next_draw = arena.data.time + .08
             glfw.make_context_current(window)
             rect = mujoco.MjrRect(0, 0, *glfw.get_framebuffer_size(window))
             mujoco.mjv_updateScene(arena.model, arena.data, opt, None, cam, mujoco.mjtCatBit.mjCAT_ALL, scene)
