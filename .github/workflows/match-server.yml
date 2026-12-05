@@ -33,7 +33,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Go build failed' }
           foreach ($name in 'Auto','Manual') { Copy-Item 'Roki Football/Roki Football Server.exe' "Roki Football/Roki Football $name.exe" -Force }
           Copy-Item docs/Match-server-RU.md 'Roki Football/Как играть.txt' -Force
-          tar -a -cf Roki-Football-Server-Windows-x64.zip 'Roki Football'
+          python -m zipfile -c Roki-Football-Server-Windows-x64.zip 'Roki Football'
           if ($LASTEXITCODE) { throw 'Packaging failed' }
       - uses: actions/upload-artifact@v4
         with:
@@ -52,7 +52,7 @@ jobs:
       - name: Start exact shipped menu on fresh runner
         shell: pwsh
         run: |
-          tar -xf Roki-Football-Server-Windows-x64.zip
+          Expand-Archive Roki-Football-Server-Windows-x64.zip -DestinationPath .
           $p = Start-Process 'Roki Football/Roki Football Server.exe' -PassThru
           for ($i=0; $i -lt 50; $i++) {
             $menu = Get-Process pythonw -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like 'Roki Football*' }
