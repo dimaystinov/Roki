@@ -18,6 +18,7 @@ import numpy as np
 
 import sim_roki2 as sim
 from roki_ng.supervisor.game.simple_goalkeeper import SimpleGoalkeeper
+from roki_ng.supervisor.game.legacy_strategy import OriginalStrategy
 from sim_scene import opponent_material, opposing_start
 from sim_referee import PitchReferee, painted_limits
 
@@ -25,34 +26,59 @@ from sim_referee import PitchReferee, painted_limits
 from sim_spectators import add_spectators, move_spectators, spectator_ids
 
 
-def match_model(spectators=False):
+DEFAULT_ROSTER = ("", "keeper_", "visitor_", "ally_keeper_")
+
+
+def match_model(spectators=False, roster=DEFAULT_ROSTER):
     scene = ET.parse(sim.SCENE)
     players = ET.parse(sim.SCENE.parent / scene.find("include").get("file"))
     world = scene.find("worldbody")
     if spectators:
         add_spectators(world)
     actuators = ET.SubElement(scene.getroot(), "actuator")
-    for prefix in ("keeper_", "visitor_", "ally_keeper_"):
+    for prefix in (name for name in roster if name):
         for source, parent in [(players.find("worldbody/body[@name='torso_1']"), world),
                                (world.find("body[@name='sim_camera_mount']"), world),
                                *((servo, actuators) for servo in players.find("actuator"))]:
             node = copy.deepcopy(source)
             for element in node.iter():
-                if prefix in ('keeper_', 'visitor_') and element.tag == 'geom' and 'material' in element.attrib:
+                if prefix in ('keeper_', 'visitor_', 'visitor_wing_') and element.tag == 'geom' and 'material' in element.attrib:
                     element.set('material', opponent_material(element.get('mesh'), element.get('material')))
                 for key in ("name", "joint"):
                     if key in element.attrib:
                         element.set(key, prefix + element.get(key))
             parent.append(node)
-    # Preserve relative paths to the existing shared CAD and textures.
-    with tempfile.NamedTemporaryFile(dir=sim.SCENE.parent, suffix=".xml", delete=False) as xml:
-        filename = Path(xml.name)
-    # Close the Windows file handle before MuJoCo reopens the XML.
-    try:
-        scene.write(filename, encoding="utf-8")
-        return mujoco.MjModel.from_xml_path(str(filename))
-    finally:
-        filename.unlink(missing_ok=True)
+    assets = {str(f.relative_to(sim.SCENE.parent).as_posix()): f.read_bytes()
+              for f in sim.SCENE.parent.rglob("*") if f.is_file() and f != sim.SCENE}
+    return mujoco.MjModel.from_xml_string(ET.tostring(scene.getroot(), encoding="unicode"), assets)
+
+
+def paint_training_pitch(model, layout):
+    """Draw markings in metres so enlarging the pitch preserves the 60 cm circle."""
+    tex = model.texture("fieldtex").id
+    h, w = int(model.tex_height[tex]), int(model.tex_width[tex])
+    start = int(model.tex_adr[tex])
+    image = model.tex_data[start:start+h*w*3].reshape(h,w,3)
+    image[:] = (54, 114, 75)
+    sx, sy = w/layout["field_length_m"], h/layout["field_width_m"]
+    hx, hy = painted_limits(layout)
+    def pixel(x,y):
+        return round(w/2+x*sx), round(h/2+y*sy)
+    white, line = (245,245,245), max(1, round(.05*sx))
+    def segment(a,b):
+        cv2.line(image,pixel(*a),pixel(*b),white,line)
+    def box(a,b):
+        cv2.rectangle(image,pixel(*a),pixel(*b),white,line)
+    box((-hx+.025,-hy+.025),(hx-.025,hy-.025))
+    segment((0,-hy+.025),(0,hy-.025))
+    cv2.ellipse(image,pixel(0,0),(round(.30*sx),round(.30*sy)),0,0,360,white,line)
+    for sign in (-1,1):
+        x = sign*(hx-.025)
+        box((x,-.60),(x-sign*.25,.60))
+        for y in (-.65,0.,.65):
+            cx = sign*(hx-.90)
+            segment((cx-.035,y),(cx+.035,y))
+            segment((cx,y-.035),(cx,y+.035))
 
 
 class PlayerData:
@@ -130,7 +156,45 @@ class PlayerWorld(sim.World):
         return self.last_bgr
 
 
-class MatchAdapter(sim.GameAdapter):
+class LeaguePlayer(sim.SimpleFootball):
+    """Run the original Roki2Soccer decisions against this player's camera and IMU."""
+    def __init__(self, game, parameters, entry, delay):
+        super().__init__(game, parameters, entry, delay)
+        self.is_keeper = entry == "goalkeeper"
+        self.league_entry = entry
+        game.s.params.values = parameters
+        game.keeper_watch = None
+        game.forward_misses = 0
+        game.forward_replan = False
+        game.last_action_sequence = -1
+
+    async def step(self):
+        if self.kickoff_pending and not self.is_keeper:
+            self.kickoff_pending = False
+            await self.g._original_kickoff(self.p, self.league_entry)
+        elif self.is_keeper:
+            await self.g._original_keeper(self.p, self.league_entry)
+        else:
+            await self.g._original_forward(self.p, self.league_entry)
+
+
+class MatchAdapter(sim.GameAdapter, OriginalStrategy):
+    @staticmethod
+    def _capture_now():
+        return time.monotonic_ns()
+
+    async def _ball(self):
+        await self._poll_localisation()
+        _, _, _, point = self.observe_ball()
+        result = dict(valid=point is not None, frame_sequence=self.world.sequence,
+                      sensor_timestamp_ns=self._capture_now())
+        if point is None:
+            result["reason"] = "no_ball"
+        else:
+            result.update(x_m=float(point[0]), y_m=float(point[1]))
+        self.info["ball"] = result
+        return dict(running=True, age_ms=0., result=result)
+
     async def _move(self, op, args, **kwargs):
         if op in ("game.walk", "game.jump", "motion.kick", "motion.splits"):
             name = self.world.prefix.rstrip("_") or "home"
@@ -144,6 +208,9 @@ class MatchAdapter(sim.GameAdapter):
         return result
 
     async def _call(self, worker, op, args=None):
+        if worker == "detection" and op == "ball.geometry":
+            # observe_ball projects each fresh rendered frame with live camera extrinsics.
+            return {}
         if worker == "detection" and op == "ball.status":
             scene = self.scene or {}
             ball = scene.get("ball")
@@ -163,10 +230,19 @@ class MatchAdapter(sim.GameAdapter):
 
 
 class Match:
-    def __init__(self, *, side=None, keeper_y=0., start_y=0., yaw_offset=0., parameters=None, record=False, imu_seed=0, entry="center", spectators=False, shared=None, visitor_kickoff=False, elapsed=0.):
+    def __init__(self, *, side=None, keeper_y=0., start_y=0., yaw_offset=0., parameters=None, record=False, imu_seed=0, entry="center", spectators=False, shared=None, visitor_kickoff=False, elapsed=0., roster=DEFAULT_ROSTER, programs=None, field_style=None):
         self.settings = sim.load_settings(sim.SETTINGS)
-        self.model = shared[0] if shared else match_model(spectators)
+        programs = programs or {}
+        if field_style == "large":
+            self.settings["layout"].update(field_length_m=5.,field_width_m=3.75,
+                                           yellow_goal_x_m=2.125,blue_goal_x_m=-2.125)
+            self.settings["viewer"]["distance_m"] = 6.
+        elif field_style:
+            self.settings["field"]["style"] = field_style
+        self.model = shared[0] if shared else match_model(spectators, roster)
         sim.apply_settings(self.model, self.settings)
+        if field_style == "large":
+            paint_training_pitch(self.model, self.settings["layout"])
         self.data = shared[1] if shared else mujoco.MjData(self.model)
         if shared:
             mujoco.mj_resetData(self.model, self.data)
@@ -229,16 +305,28 @@ class Match:
             ("keeper_", (blue-.10*facing, keeper_y), quat, SimpleGoalkeeper, 0., 1),
             ("visitor_", mirror, quat, sim.SimpleFootball, 0. if visitor_kickoff else 30., 1),
             ("ally_keeper_", (yellow+.10*facing, 0.), [0.,0.,0.,1.] if facing < 0 else [1.,0.,0.,0.], SimpleGoalkeeper, 0., 0),
+            ("ally_wing_", (-.65*facing, -.56), [math.cos(yaw/2),0.,0.,math.sin(yaw/2)], sim.SimpleFootball, 0., 0),
+            ("visitor_wing_", (.65*facing, .56), quat, sim.SimpleFootball, 30., 1),
         ):
+            if prefix not in roster:
+                continue
             params = p | {"match.own_goal": own}
             if side is not None:
                 params["game.simple_football.kickoff_side"] = side
             if role is SimpleGoalkeeper:
                 # From the goal line the centre mark is ~1.7 m away.
                 params["game.head_tilt"] = params["head.field_tilt"] + 350
+            is_keeper = role is SimpleGoalkeeper
+            if programs.get(prefix) == "roki2soccer":
+                role = LeaguePlayer
             world = PlayerWorld(self, prefix, start, rotation, params)
             game = MatchAdapter(world, params, imu_seed=imu_seed*3+len(self.players))
-            strategy = role(game, params, entry if not prefix else ("goalkeeper" if role is SimpleGoalkeeper else "center"), delay)
+            strategy = role(game, params, entry if not prefix else ("goalkeeper" if is_keeper else "center"), delay)
+            if prefix.endswith("wing_"):
+                strategy.kickoff_pending = False
+                strategy.opening_touch_required = False
+                strategy.start_heading_pending = False
+                strategy.attack_axis = world.yaw
             if delay:
                 strategy.opening_touch_required = False
                 strategy.attack_axis = world.yaw
@@ -246,10 +334,13 @@ class Match:
             self.contact_roots[m.body(prefix+"torso_1").id] = (prefix.rstrip("_") or "home", world, game)
         mujoco.mj_forward(m, self.data)
         self.referee = PitchReferee(m, self.data, self.settings['layout'],
-                                   {'torso_1': 'yellow', 'keeper_torso_1': 'blue', 'visitor_torso_1': 'blue', 'ally_keeper_torso_1': 'yellow'})
+                                   {w.prefix+'torso_1': ('blue' if w.prefix.startswith(('visitor', 'keeper')) else 'yellow')
+                                    for w, _, _, _ in self.players})
         self.keeper_foot_geoms = {}
         self.keeper_foot_limits = {}
         for prefix in ('keeper_', 'ally_keeper_'):
+            if prefix not in roster:
+                continue
             feet = [m.joint(prefix + side + '_ankle_roll_joint').bodyid.item()
                     for side in ('left', 'right')]
             ids = np.flatnonzero(np.isin(m.geom_bodyid, feet) & ((m.geom_contype | m.geom_conaffinity) != 0))

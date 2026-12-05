@@ -1,0 +1,85 @@
+name: Build and verify Windows match server
+on:
+  push:
+    branches: [codex/football-match-server-1.1]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - shell: pwsh
+        name: Build portable Windows launcher
+        run: |
+          curl.exe -fLsS --retry 3 -o base.zip https://github.com/dimaystinov/Roki/releases/download/football-1.0.0/Roki-Football-Windows-x64.zip
+          if ((Get-FileHash base.zip).Hash -ne 'f1e5eed2725c054cbfc646e03850292ba0dd184ec53db3eec3d8e0d6cbb1b1b0') { throw 'Base hash mismatch' }
+          tar -xf base.zip
+          $r = "Roki Football/runtime"
+          $py = python -c "import sys; print(sys.base_prefix)"
+          Copy-Item "$py/DLLs/_tkinter.pyd","$py/DLLs/tcl86t.dll","$py/DLLs/tk86t.dll" "$r/"
+          Copy-Item -Recurse "$py/tcl" "$r/tcl"
+          Copy-Item -Recurse "$py/Lib/tkinter" "$r/Lib/site-packages/tkinter"
+          python -m pip install --only-binary=:all: --no-deps av==15.1.0 --target "$r/Lib/site-packages"
+          if ($LASTEXITCODE) { throw 'Video encoder missing' }
+          $scripts = "roki-ng-operator-gui/scripts"
+          foreach ($script in 'watch_match','play_soccer','arena_control','arena_video','arena_player','match_setup') {
+            Copy-Item "$scripts/$script.py" "Roki Football/game/$scripts/" -Force
+          }
+          go build -trimpath -ldflags="-s -w -H windowsgui" -o "Roki Football/Roki Football Server.exe" roki-ng-operator-gui/packaging/game/launcher.go
+          if ($LASTEXITCODE) { throw 'Go build failed' }
+          foreach ($name in 'Auto','Manual') { Copy-Item 'Roki Football/Roki Football Server.exe' "Roki Football/Roki Football $name.exe" -Force }
+          Copy-Item docs/Match-server-RU.md 'Roki Football/Как играть.txt' -Force
+          tar -a -cf Roki-Football-Server-Windows-x64.zip 'Roki Football'
+          if ($LASTEXITCODE) { throw 'Packaging failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-server
+          path: Roki-Football-Server-Windows-x64.zip
+          compression-level: 0
+  match:
+    needs: package
+    runs-on: windows-2022
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-server
+      - name: Start exact shipped menu on fresh runner
+        shell: pwsh
+        run: |
+          tar -xf Roki-Football-Server-Windows-x64.zip
+          $p = Start-Process 'Roki Football/Roki Football Server.exe' -PassThru
+          for ($i=0; $i -lt 50; $i++) {
+            $menu = Get-Process pythonw -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like 'Roki Football*' }
+            if ($menu) { break }
+            Start-Sleep 1
+          }
+          if (!$menu) { Get-Content "$env:LOCALAPPDATA/RokiFootball/game-*.log"; throw 'Setup window missing' }
+          Write-Host "Menu title: $($menu.MainWindowTitle)"
+          $menu.CloseMainWindow()
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Exercise mixed 3v3 with two real Roki FPV Qt controllers
+        shell: pwsh
+        run: |
+          python -m pip install PySide6-Essentials==6.8.3 msgpack
+          if ($LASTEXITCODE) { throw 'Operator dependencies failed' }
+          $ip = (Get-NetIPConfiguration | Where-Object IPv4DefaultGateway | Select-Object -First 1).IPv4Address.IPAddress
+          if (!$ip) { throw 'No LAN interface' }
+          $p = Start-Process 'Roki Football/Roki Football Server.exe' -ArgumentList "--server --home 3 --away 3 --field plain --ip $ip --port 28094 --seconds 35 --programs manual simple roki2soccer simple manual simple --check" -PassThru
+          try {
+            for ($i=0; $i -lt 90; $i++) {
+              if (Select-String -Quiet -Path "$env:LOCALAPPDATA/RokiFootball/game-*.log" -Pattern 'MATCH READY') { break }
+              Start-Sleep 1
+            }
+            python roki-ng-operator-gui/packaging/game/check_fpv_match.py $ip 28094
+            if ($LASTEXITCODE) { throw 'FPV test failed' }
+            if (!$p.WaitForExit(360000) -or $p.ExitCode -ne 0) { throw 'Simulation failed' }
+            if (!(Select-String -Quiet -Path "$env:LOCALAPPDATA/RokiFootball/game-*.log" -Pattern '^FINISH')) { throw 'No match result' }
+          } finally { Get-Content "$env:LOCALAPPDATA/RokiFootball/game-*.log" -Tail 30 }

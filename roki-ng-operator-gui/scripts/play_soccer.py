@@ -164,7 +164,11 @@ async def run(mode, smoke):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("auto", "manual"))
+    parser.add_argument("mode", choices=("auto", "manual", "server"))
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
-    asyncio.run(run(args.mode, args.smoke))
+    if not args.smoke:
+        from match_setup import setup
+        setup(args.mode)
+    else:
+        asyncio.run(run(args.mode, args.smoke))

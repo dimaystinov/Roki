@@ -26,8 +26,20 @@ func launch() error {
 		python = filepath.Join(root, "runtime", "bin", "python3.11")
 	}
 	args := []string{"-I", "-B", filepath.Join(root, "game", "roki-ng-operator-gui", "scripts", "play_soccer.py"), mode}
-	for _, a := range os.Args[1:] {
+	if strings.Contains(strings.ToLower(filepath.Base(exe)), "server") {
+		args[3] = "server"
+	}
+arguments:
+	for i, a := range os.Args[1:] {
 		switch a {
+		case "--server":
+			if i+2 < len(os.Args) {
+				args[2] = filepath.Join(root, "game", "roki-ng-operator-gui", "scripts", "arena_player.py")
+				args = append(args[:3], os.Args[i+2:]...)
+				break arguments
+			} else {
+				args[3] = "server"
+			}
 		case "--manual":
 			args[3] = "manual"
 		case "--smoke":
