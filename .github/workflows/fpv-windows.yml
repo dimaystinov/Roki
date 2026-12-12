@@ -33,7 +33,7 @@ jobs:
         run: |
           python -m pip install "mujoco>=3.3,<4" opencv-python-headless pytest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./packaging/build_windows.ps1
+          ./packaging/build_windows.ps1 -OperatorOnly
       - uses: actions/upload-artifact@v4
         with:
           name: FPV-Roki-windows-x64

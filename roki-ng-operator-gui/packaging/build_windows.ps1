@@ -1,5 +1,5 @@
 # Запуск в Developer PowerShell Visual Studio, с активным conda-окружением.
-param([switch]$NativeOnly, [switch]$PackageOnly)
+param([switch]$NativeOnly, [switch]$PackageOnly, [switch]$OperatorOnly)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
 function Checked([string]$Program, [string[]]$Arguments) {
@@ -23,7 +23,9 @@ $env:PATH = "$Install/bin;$Install/lib;$env:PATH"
 Checked 'python' @('-c',"from pathlib import Path; from PySide6.QtCore import qVersion; Path('.deps/windows/qt-version.txt').write_text(qVersion())")
 if ($NativeOnly) { exit 0 }
 Checked (Join-Path $Root '..\Roki FPV.cmd') @('--check-gui')
-Checked 'python' @('-m','pytest','tests','-q')
+$TestArgs = @('-m','pytest','tests','-q')
+if ($OperatorOnly) { $TestArgs += '--ignore-glob=tests/test_sim_*.py' }
+Checked 'python' $TestArgs
 Checked 'python' @('-m','PyInstaller','--noconfirm','packaging/fpv_roki.spec')
 # Проверка без DLL из conda и Visual Studio. У CI нет гарантированного GPU.
 $env:PATH = "$env:SystemRoot/System32;$env:SystemRoot"
