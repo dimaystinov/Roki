@@ -73,6 +73,8 @@ class Player(QObject):
     def receive_image(self, image):
         if self.phase not in ("preparing", "joining", "reconciling", "receiving"):
             return
+        if self.image.isNull():
+            self.manager.log("INFO", f"{self.ident}: интерфейс получил первый кадр {image.width()}×{image.height()}")
         self.image = image
         self.image_serial += 1
         self.last_image_at = time.monotonic()
@@ -435,6 +437,7 @@ class Streams(QObject):
         body = dict(name=p.ident, rtp_port=port)
         # Apply settings explicitly via update; never overwrite shared settings
         # with an old draft during subscribe, including concurrent start races.
+        self.log("INFO", f"{p.ident}: запрос видеоподписки на UDP {port}")
         p.phase = "joining"
         def joined(result):
             if generation != p.generation:
@@ -442,6 +445,7 @@ class Streams(QObject):
             self.remember(result)
             p.info = result
             if result["state"] in RUNNING and result.get("subscribed"):
+                self.log("INFO", f"{p.ident}: сервер подтвердил подписку, UDP {port}, SSRC {result.get('ssrc')}")
                 p.phase = "receiving"
                 if p.open_view_on_join:
                     self.openView.emit(p.ident)

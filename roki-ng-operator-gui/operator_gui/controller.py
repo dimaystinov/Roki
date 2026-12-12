@@ -4,6 +4,7 @@ from collections import deque
 from datetime import datetime
 import json
 import math
+import os
 import time
 
 from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
@@ -35,6 +36,11 @@ class Controller(QObject):
 
     def __init__(self, host, port, config_dir, parent=None):
         super().__init__(parent)
+        self.match_peer = None
+        self.match_log = None
+        if os.environ.get("ROKI_MATCH_DIAGNOSTICS") == "1":
+            from .match_log import MatchLog
+            self.match_log = MatchLog()
         self.config_dir = config_dir
         self.host, self.port = host, port
         self.transport = Session(self)
@@ -93,7 +99,7 @@ class Controller(QObject):
         self.clock.timeout.connect(self.changed.emit)
         self.clock.start()
         self._log("INFO", "Клиент запущен. Подключение только по явному действию оператора.")
-        self.streams = Streams(self.transport, self.control, self._log, self)
+        self.streams = Streams(self.transport, self.control, self._video_log, self)
         self.camera = Camera(self.transport, self.control, self)
         self.video_views = VideoViews(config_dir / "video-views.json", self)
         self.streams.openView.connect(self.video_views.show)
@@ -174,6 +180,13 @@ class Controller(QObject):
     @Slot(object)
     def _welcome(self, body):
         self.robot = str(body.get("robot_id", "unknown"))
+        # football-1.1.0 advertises these six player IDs in its welcome.
+        is_match = self.robot in {"Home forward", "Home keeper", "Home wing",
+                                  "Away forward", "Away keeper", "Away wing"}
+        self.match_peer = (self.host, self.port) if is_match else None
+        if is_match and self.match_log is None:
+            from .match_log import MatchLog
+            self.match_log = MatchLog()
         self.mode = str(body.get("state", "unknown"))
         self.owner = "Не запрошено"
         self.status_text = "Сессия установлена. Подробный статус запрашивается отдельно."
@@ -551,8 +564,29 @@ class Controller(QObject):
                           str(record.get("source", "robot")))
         else:
             self._log("INFO", f"{op}: {pretty(body)}", "robot/event")
+    def _send_match_logs(self):
+        return self.match_log is not None and (
+            self.match_peer == (self.host, self.port) or os.environ.get("ROKI_MATCH_DIAGNOSTICS") == "1"
+        )
+
+    @Slot(str, str)
+    def _video_log(self, level, message):
+        self._log(level, message)
+        if self._send_match_logs() and level == "INFO":
+            self.match_log.add(self.host, self.port, level, message)
+        path = self.config_dir / "video.log"
+        try:
+            if path.exists() and path.stat().st_size >= 2_000_000:
+                path.replace(path.with_suffix(".previous.log"))
+            with path.open("a", encoding="utf-8") as file:
+                file.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {level} {self.host}:{self.port} {message}\n")
+        except OSError as exc:
+            self._log("WARNING", f"Не удалось сохранить журнал видео: {exc}")
+
     @Slot(str, str)
     def _log(self, level, message, source="operator"):
+        if self._send_match_logs() and level in ("WARNING", "ERROR") and source == "operator":
+            self.match_log.add(self.host, self.port, level, message)
         record = dict(time=datetime.now().strftime("%H:%M:%S"), level=level,
                       source=source, message=message)
         self.history.append(record)
