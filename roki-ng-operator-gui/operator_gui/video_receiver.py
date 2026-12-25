@@ -1,6 +1,5 @@
 """GStreamer receiver, isolated from the control socket and the Qt GUI thread."""
 
-import socket
 import time
 import threading
 
@@ -19,10 +18,10 @@ def receiver_description(info, decoder, latency):
     ssrc_caps = f",ssrc=(uint){ssrc}" if ssrc is not None else ""
     tail = ("videoconvert ! video/x-raw,format=RGBA ! appsink name=frames "
             "sync=false max-buffers=1 drop=true emit-signals=true")
-    return (f'udpsrc name=network close-socket=false caps="application/x-rtp,media=video,'
+    return (f'udpsrc name=network reuse=false caps="application/x-rtp,media=video,'
             f'encoding-name=H264,payload=(int){pt},clock-rate=(int)90000{ssrc_caps}" '
-            f'! rtpjitterbuffer name=jitter latency={latency} drop-on-latency=true '
-            f'! rtph264depay ! h264parse ! {decoder} name=decoder ! {tail}')
+            f'! identity name=udp_count silent=true ! rtpjitterbuffer name=jitter latency={latency} drop-on-latency=true '
+            f'! rtph264depay ! h264parse ! identity name=h264_count silent=true ! {decoder} name=decoder ! {tail}')
 
 
 class MediaWorker(QObject):
@@ -35,7 +34,7 @@ class MediaWorker(QObject):
 
     def __init__(self):
         super().__init__()
-        self.pipeline = self.socket = self.timer = None
+        self.pipeline = self.timer = None
         self.Gst = None
         self.last_frames = 0
         self.last_frame_at = 0
@@ -89,7 +88,7 @@ class MediaWorker(QObject):
             import gi
             gi.require_version("Gst", "1.0")
             gi.require_version("GstVideo", "1.0")
-            from gi.repository import Gst, Gio, GstVideo
+            from gi.repository import Gst, GstVideo
             Gst.init(None)
             self.Gst = Gst
             self.GstVideo = GstVideo
@@ -99,11 +98,9 @@ class MediaWorker(QObject):
             self.log.emit("INFO", "Video receiver: " + launch)
             self.pipeline = Gst.parse_launch(launch)
             self.pipeline.get_by_name("frames").connect("new-sample", self.sample)
-            # Own a non-reusable UDP port: another player must not steal packets.
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.bind(("0.0.0.0", info["rtp_port"]))
-                self.socket = Gio.Socket.new_from_fd(sock.detach())
-            self.pipeline.get_by_name("network").set_property("socket", self.socket)
+            # Let GStreamer allocate and own the socket on every platform.
+            network = self.pipeline.get_by_name("network")
+            network.set_property("port", info["rtp_port"])
             if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
                 raise RuntimeError("GStreamer отказался запустить приёмник")
             self.last_frames = 0
@@ -114,7 +111,15 @@ class MediaWorker(QObject):
             self.timer.setInterval(100)
             self.timer.timeout.connect(self.poll)
             self.timer.start()
-            self.ready.emit(self.socket.get_local_address().get_port())
+            port = network.get_property("port")
+            if not port:
+                raise RuntimeError("Приёмник не получил локальный UDP-порт")
+            self.port = port
+            self.previous_counts = (0, 0, 0)
+            self.previous_check = time.monotonic()
+            self.last_diagnosis = None
+            self.log.emit("INFO", f"Приёмник слушает UDP 0.0.0.0:{port}, декодер {settings['decoder']}")
+            self.ready.emit(port)
         except Exception as exc:
             self.error.emit(str(exc))
             self.stop()
@@ -153,6 +158,24 @@ class MediaWorker(QObject):
         stats = self.pipeline.get_by_name("jitter").get_property("stats")
         rtp = {stats.nth_field_name(i): stats.get_value(stats.nth_field_name(i))
                for i in range(stats.n_fields())} if stats is not None else {}
+        if now - self.previous_check >= 3 or (self.last_diagnosis is None and self.copied):
+            counts = tuple(self.pipeline.get_by_name(name).get_property("stats").get_value("num-buffers")
+                           for name in ("udp_count", "h264_count")) + (self.copied,)
+            udp, h264, images = (n - old for n, old in zip(counts, self.previous_counts))
+            if images:
+                diagnosis = "Декодированные кадры поступают"
+            elif not udp:
+                diagnosis = "На сокет не поступают UDP-пакеты"
+            elif not h264:
+                diagnosis = "UDP поступает, H.264 после RTP и парсера отсутствует"
+            else:
+                diagnosis = "H.264 поступает, декодированный кадр отсутствует"
+            if diagnosis != self.last_diagnosis:
+                self.log.emit("INFO" if images else "WARNING",
+                              f"UDP {self.port}: {diagnosis}. Всего UDP={counts[0]}, "
+                              f"H264={counts[1]}, кадров={counts[2]}; {size}; RTP={rtp}")
+                self.last_diagnosis = diagnosis
+            self.previous_counts, self.previous_check = counts, now
         self.status.emit(dict(frames=frames, fps=self.fps, size=size,
                               stalled=now - self.last_frame_at > 3, rtp=rtp))
 
@@ -165,9 +188,6 @@ class MediaWorker(QObject):
         if self.pipeline is not None:
             self.pipeline.set_state(self.Gst.State.NULL)
             self.pipeline = None
-        if self.socket is not None:
-            self.socket.close()
-            self.socket = None
         self.take_image()
         self.stopped.emit()
 
