@@ -1,0 +1,72 @@
+name: Publish FPV Roki 1.2.2
+on:
+  push:
+    branches: [codex/fpv-1.2.2]
+permissions:
+  contents: read
+concurrency: fpv-1.2.2-release
+jobs:
+  package:
+    if: github.repository == 'dimaystinov/Roki'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.8'
+      - name: Fetch the stable native Windows runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download fpv-1.2.0 --pattern 'FPV-Roki-windows-x64.zip'
+      - name: Build Windows distribution and update archives
+        run: |
+          python -m pip install pyinstaller==6.22.3
+          if ($LASTEXITCODE) { throw 'PyInstaller setup failed' }
+          python roki-ng-operator-gui/packaging/session_release.py FPV-Roki-windows-x64.zip release
+          if ($LASTEXITCODE) { throw 'Package failed' }
+          tar -xf release/FPV-Roki-windows-x64.zip
+          if ($LASTEXITCODE) { throw 'Unzip failed' }
+      - name: Check packaged video and GUI
+        shell: pwsh
+        env:
+          QT_QUICK_BACKEND: software
+        run: |
+          foreach ($check in '--self-test-video', '--self-test-gui') {
+            $p = Start-Process -FilePath 'FPV Roki/FPV Roki.exe' -ArgumentList $check -WindowStyle Hidden -PassThru
+            if (-not $p.WaitForExit(90000)) { throw "Timeout on $check" }
+            Get-Content fpv-self-test.log -Encoding utf8
+            if ($p.ExitCode -ne 0) { throw "Failed $check" }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-1.2.2
+          path: release/
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
+  publish:
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-1.2.2
+          path: release
+      - name: Check files and publish the verified draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd release && sha256sum --check SHA256SUMS.txt)
+          gh release create fpv-1.2.2 --target "$GITHUB_SHA" --draft \
+            --title "FPV Roki 1.2.2 — видео через UDP-сессию управления" \
+            --notes-file roki-ng-operator-gui/packaging/release-1.2.2.md release/*.zip release/SHA256SUMS.txt
+          gh release edit fpv-1.2.2 --draft=false --latest

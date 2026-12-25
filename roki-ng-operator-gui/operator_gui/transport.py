@@ -12,6 +12,7 @@ from PySide6.QtCore import QObject, QSocketNotifier, QThread, QTimer, Qt, Signal
 from operator_gui.packet import envelope
 
 LIMIT = 1400
+SESSION_RTP = "session-rtp-v1"
 
 
 def decode(data):
@@ -52,6 +53,7 @@ class Transport(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.sock = self.notifier = None
+        self.rtp_routes = {}
         self.address = None
         self.phase = "disconnected"
         self.generation = self.ident = 0
@@ -92,6 +94,7 @@ class Transport(QObject):
                 raise ValueError("Port must be 1..65535")
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.sock = sock
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2_000_000)
             if sys.platform.startswith("linux"):
                 sock.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_MTU_DISCOVER", 10), 2)
             elif sys.platform == "darwin":
@@ -130,6 +133,9 @@ class Transport(QObject):
             except OSError:
                 pass
         self.timer.stop()
+        for relay in self.rtp_routes.values():
+            relay.close()
+        self.rtp_routes.clear()
         if self.notifier:
             self.notifier.setEnabled(False)
             self.notifier.deleteLater()
@@ -253,9 +259,27 @@ class Transport(QObject):
             dropped, self.inbox_dropped = self.inbox_dropped, 0
             self.notification.emit(dict(generation=self.generation, messages=messages, dropped=dropped))
 
+    @Slot(int, object, int)
+    def route_rtp(self, generation, ssrc, port):
+        if not self.connected or generation != self.generation:
+            return
+        old = self.rtp_routes.pop(ssrc, None)
+        if old is not None:
+            old.close()
+        if not 1024 <= port <= 65535:
+            return
+        try:
+            # The decoder port is chosen locally, never supplied by the peer.
+            relay = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            relay.connect(("127.0.0.1", port))
+            relay.setblocking(False)
+            self.rtp_routes[ssrc] = relay
+        except OSError as exc:
+            self.diagnostic.emit("ERROR", f"RTP: {exc}")
+
     def _read(self, *_):
         # Bound each event-loop turn so malformed/flooding traffic cannot monopolize Qt.
-        for _ in range(32):
+        for _ in range(128):
             if self.sock is None:
                 return
             try:
@@ -267,6 +291,15 @@ class Transport(QObject):
                 self.diagnostic.emit("ERROR", str(exc))
                 break
             if address != self.address:
+                continue
+            # RTP v2, H.264 payload 96. Media never refreshes the control timeout.
+            if 12 < len(data) <= 1200 and data[0] == 0x80 and data[1] & 127 == 96:
+                relay = self.rtp_routes.get(int.from_bytes(data[8:12], "big"))
+                if relay is not None:
+                    try:
+                        relay.send(data)
+                    except OSError:
+                        pass  # A stopped/slow decoder must not disconnect control.
                 continue
             try:
                 message = decode(data)
@@ -346,6 +379,7 @@ class Session(QObject):
     deliveryDone = Signal()
     driveRequested = Signal(object)
     interruptRequested = Signal(str, object, str)
+    routeRtp = Signal(int, object, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -365,6 +399,7 @@ class Session(QObject):
         self.deliveryDone.connect(self.worker.delivery_done)
         self.driveRequested.connect(self.worker.drive)
         self.interruptRequested.connect(self.worker.interrupt)
+        self.routeRtp.connect(self.worker.route_rtp)
         self.worker.stateChanged.connect(self._state)
         for name in ("welcomed", "response", "failed", "notification", "diagnostic"):
             getattr(self.worker, name).connect(getattr(self, name))

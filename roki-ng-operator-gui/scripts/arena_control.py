@@ -11,16 +11,27 @@ class PlayerPort(asyncio.DatagramProtocol):
         self.name, self.game = name, game
         self.peer = self.owner = self.task = self.drive = None
         self.last_seen = 0.
+        self.last_invalid_log = -5.
+        self.awaiting_request = False
         self.mode = "IDLE"
         self.seq = -1
         self.cache = {}
         self.jobs = {}
         self.serial = 0
         self.video = HeadStream(game.world)
+        self.subscriptions = {}
+        self.sample_sequence = {}
+        self.next_sample = {}
 
     def connection_made(self, transport):
         self.transport = transport
         self.ip, self.port = transport.get_extra_info("sockname")[:2]
+
+    def error_received(self, error):
+        print(f"UDP {self.port}: {error}", flush=True)
+
+    def log_connection(self, addr, event):
+        print(f"{time.strftime('%H:%M:%S')} UDP {self.port} {addr[0]}:{addr[1]} {event}", flush=True)
 
     def halt(self):
         self.drive = None
@@ -35,11 +46,24 @@ class PlayerPort(asyncio.DatagramProtocol):
 
     def tick(self):
         now = time.monotonic()
-        if self.peer and now-self.last_seen > 2:
+        if self.peer and now-self.last_seen > 5:
+            self.log_connection(self.peer, "session timeout")
             self.release()
             self.peer = None
             self.cache.clear()
+            self.subscriptions.clear()
+            self.next_sample.clear()
         self.video.tick()
+        self.video.forward_rtp(self.transport, self.peer)
+        if self.peer:
+            for topic, rate in self.subscriptions.items():
+                if now >= self.next_sample.get(topic, 0.):
+                    sequence = self.sample_sequence.get(topic, 0) + 1
+                    self.sample_sequence[topic] = sequence
+                    sample = (self.power_sample() if topic == "body.power" else self.motion_sample())
+                    sample |= dict(subscription=topic, sequence=sequence)
+                    self.transport.sendto(pack(envelope("sample", "data.sample", sample, id=0)), self.peer)
+                    self.next_sample[topic] = now + 1/rate
         if self.drive and self.mode == "MANUAL" and now-self.drive[0] < .35 and not self.busy:
             _,x,y,yaw = self.drive
             if abs(yaw) > .05:
@@ -81,19 +105,28 @@ class PlayerPort(asyncio.DatagramProtocol):
             if not isinstance(ident,int):
                 return
             if kind == "hello":
-                if self.peer and self.peer != addr and time.monotonic()-self.last_seen <= 2:
+                if self.peer and self.peer != addr and time.monotonic()-self.last_seen <= 5:
+                    error = Fault("busy", f"Player on UDP {self.port} is busy. Choose another player.", True)
+                    self.transport.sendto(pack(envelope("response", body={"error": error.as_dict()}, id=ident)), addr)
+                    self.log_connection(addr, "hello -> busy")
                     return
                 if self.peer != addr:
                     self.release()
                     self.cache.clear()
+                    self.subscriptions.clear()
+                    self.next_sample.clear()
                     self.seq = -1
                 self.peer = addr
+                self.awaiting_request = True
                 self.last_seen = time.monotonic()
                 response = envelope("welcome",body=dict(robot_id=self.name,operator_ip=addr[0],
-                    heartbeat_ms=500,session_timeout_ms=2000,drive_timeout_ms=350,state=self.mode,max_datagram=1400),id=ident)
+                    heartbeat_ms=500,session_timeout_ms=5000,drive_timeout_ms=350,state=self.mode,max_datagram=1400),id=ident)
             elif addr != self.peer:
                 return
             else:
+                if self.awaiting_request:
+                    self.log_connection(addr, "first packet after welcome")
+                    self.awaiting_request = False
                 self.last_seen = time.monotonic()
                 op = msg.get("op")
                 if kind == "sample":
@@ -114,7 +147,12 @@ class PlayerPort(asyncio.DatagramProtocol):
                         del self.cache[next(iter(self.cache))]
                 response = self.cache[ident]
             self.transport.sendto(pack(response),addr)
+            if kind == "hello":
+                self.log_connection(addr, "hello -> welcome")
         except (Fault,ValueError,TypeError):
+            if time.monotonic() - self.last_invalid_log >= 5:
+                self.last_invalid_log = time.monotonic()
+                self.log_connection(addr, "invalid FPV packet")
             return
 
     def command(self, op, b, addr):
@@ -125,12 +163,28 @@ class PlayerPort(asyncio.DatagramProtocol):
             return dict(items=items[start:start+size], next_offset=start+size if start+size<len(items) else None)
         if op in OPS:
             return self.video.command(op,b,addr[0],self.owner)
+        if op == "data.list":
+            return dict(items=[dict(name="body.power", kind="state", max_rate_hz=1),
+                               dict(name="motion.state", kind="state", max_rate_hz=10)])
+        if op == "data.subscribe":
+            topic = choice(b, "topic", None, ("body.power", "motion.state"))
+            rate = number(b, "rate_hz", 1, .2, 10)
+            self.subscriptions[topic] = rate
+            self.next_sample[topic] = 0.
+            return dict(subscription_id=topic, rate_hz=rate)
+        if op == "data.unsubscribe":
+            topic = b.get("subscription_id")
+            self.subscriptions.pop(topic, None)
+            self.next_sample.pop(topic, None)
+            return {}
+        if op == "data.snapshot" and b.get("topic") == "body.power":
+            return self.power_sample()
         if op == "data.snapshot" and b.get("topic") == "motion.state":
-            head = dict(zip(("pan","tilt"),self.game.world.head_targets))
-            return dict(topic="motion.state",valid=True,age_ms=0,data=dict(head=head))
+            return self.motion_sample()
         if op in ("session.heartbeat","system.status"):
             return dict(state=self.mode,owner=self.owner,counters={},workers={})
         if op == "session.close":
+            self.log_connection(addr, "session closed")
             self.release()
             self.peer = None
             return {"closing":True}
@@ -174,6 +228,15 @@ class PlayerPort(asyncio.DatagramProtocol):
         if op == "motion.pose":
             return self.begin(op,{"name":choice(b,"name","base_stand",("base_stand","crouch"))})
         raise Fault("not_supported",f"Unsupported match operation: {op}")
+
+    @staticmethod
+    def power_sample():
+        return dict(topic="body.power", valid=False, age_ms=0,
+                    data=dict(valid=False, simulated=True, error=None))
+
+    def motion_sample(self):
+        head = dict(zip(("pan", "tilt"), self.game.world.head_targets))
+        return dict(topic="motion.state", valid=True, age_ms=0, data=dict(head=head))
 
     async def close(self):
         self.release()

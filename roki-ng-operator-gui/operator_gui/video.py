@@ -4,6 +4,7 @@ from urllib.parse import quote
 from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
 from PySide6.QtGui import QImage
 from .control import scalar
+from .transport import SESSION_RTP
 from .video_receiver import Receiver, receiver_description
 
 RUNNING = ("starting", "running")
@@ -48,6 +49,7 @@ class Player(QObject):
         self.port, self.decoder = 0, ""
         self.generation = 0
         self.receiver = None
+        self.rtp_route = None
         self.stopping = False
         self.open_view_on_join = True
         self.image = QImage()
@@ -93,6 +95,9 @@ class Player(QObject):
         self.imageChanged.emit()
 
     def close(self, message=""):
+        if self.rtp_route is not None:
+            self.manager.session.routeRtp.emit(*self.rtp_route, 0)
+            self.rtp_route = None
         self.generation += 1
         self.phase, self.error = "stopped", message
         if self.receiver:
@@ -437,7 +442,12 @@ class Streams(QObject):
         body = dict(name=p.ident, rtp_port=port)
         # Apply settings explicitly via update; never overwrite shared settings
         # with an old draft during subscribe, including concurrent start races.
-        self.log("INFO", f"{p.ident}: запрос видеоподписки на UDP {port}")
+        via_session = p.info.get("session_rtp") == SESSION_RTP
+        if via_session:
+            body = dict(name=p.ident, transport=SESSION_RTP)
+            self.log("INFO", f"{p.ident}: запрос видео через UDP-сессию управления")
+        else:
+            self.log("INFO", f"{p.ident}: запрос видеоподписки на UDP {port}")
         p.phase = "joining"
         def joined(result):
             if generation != p.generation:
@@ -445,6 +455,14 @@ class Streams(QObject):
             self.remember(result)
             p.info = result
             if result["state"] in RUNNING and result.get("subscribed"):
+                if via_session:
+                    ssrc = result.get("ssrc")
+                    if (result.get("transport") != SESSION_RTP or type(ssrc) is not int
+                            or not 0 < ssrc < 2**32):
+                        self.receiver_error(p, "Сервер не подтвердил видео через UDP-сессию")
+                        return
+                    p.rtp_route = (self.session.generation, ssrc)
+                    self.session.routeRtp.emit(*p.rtp_route, port)
                 self.log("INFO", f"{p.ident}: сервер подтвердил подписку, UDP {port}, SSRC {result.get('ssrc')}")
                 p.phase = "receiving"
                 if p.open_view_on_join:

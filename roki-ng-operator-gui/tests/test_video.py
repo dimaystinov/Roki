@@ -1,3 +1,4 @@
+import socket
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -97,6 +98,26 @@ class VideoTests(unittest.TestCase):
         self.start()
         self.assertEqual(len(self.controller.video_views.entries), 1)
         self.assertEqual(sum(m['op'] == 'videostream.subscribe' for m in self.robot.requests), 1)
+
+    def test_session_rtp_only_for_negotiated_peer_and_ssrc(self):
+        self.robot.streams["stream"]["session_rtp"] = "session-rtp-v1"
+        self.manual()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as decoder:
+            decoder.bind(("127.0.0.1", 0))
+            decoder.settimeout(1)
+            p = self.start(port=decoder.getsockname()[1])
+            request = next(m for m in self.robot.requests if m['op'] == 'videostream.subscribe')
+            self.assertEqual(request["body"], dict(name="stream", transport="session-rtp-v1"))
+            wait_until(lambda: bool(self.manager.session.worker.rtp_routes))
+            header = bytes([128, 224]) + bytes(6)
+            packet = header + p.info["ssrc"].to_bytes(4, "big") + b"frame"
+            decoder.sendto(packet + b"foreign", self.robot.client)
+            self.robot.sock.sendto(header + bytes(4) + b"old", self.robot.client)
+            self.robot.sock.sendto(packet, self.robot.client)
+            self.assertEqual(decoder.recv(1200), packet)
+            self.manager.unsubscribe("stream")
+            wait_until(lambda: not self.manager.session.worker.rtp_routes)
+            self.assertEqual(self.manager.session.worker.invalid_packets, 0)
 
     def test_unchanged_catalogs_and_stats_do_not_reset_selectors(self):
         self.manual(); p = self.start()

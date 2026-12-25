@@ -270,7 +270,11 @@ class FakeRobot:
                     item.update(state="running", ssrc=1234+self.video_run)
                 if not item["subscribed"]:
                     item["receivers"] += 1
-                item.update(subscribed=True, destination=["127.0.0.1",body["rtp_port"]])
+                if body.get("transport") == "session-rtp-v1":
+                    assert item.get("session_rtp") == body["transport"]
+                    item.update(subscribed=True, transport=body["transport"])
+                else:
+                    item.update(subscribed=True, destination=["127.0.0.1",body["rtp_port"]])
                 item["producer"] = dict(requested=True, publishing=True)
             elif op == "videostream.unsubscribe":
                 if item["subscribed"]:

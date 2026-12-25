@@ -2,17 +2,93 @@
 import argparse
 import asyncio
 import os
+import socket
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
+
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from play_soccer import manual, WALKS, TURNS, glfw, mujoco, Fault
 from watch_match import Match
 from arena_control import PlayerPort
+from arena_camera_process import CameraWorker
 
 HOME = ("", "ally_keeper_", "ally_wing_")
 AWAY = ("visitor_", "keeper_", "visitor_wing_")
+
+
+def match_socket(ip, port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind((ip, port))
+        if sys.platform == "win32":
+            # Windows otherwise reports ICMP from a departed FPV client as
+            # WSAECONNRESET and can stop the asyncio receive loop.
+            import ctypes
+            winsock = ctypes.WinDLL("ws2_32")
+            ioctl = winsock.WSAIoctl
+            ioctl.argtypes = [ctypes.c_size_t, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong,
+                              ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+                              ctypes.c_void_p, ctypes.c_void_p]
+            ioctl.restype = ctypes.c_int
+            disabled = ctypes.c_ulong(0)
+            returned = ctypes.c_ulong()
+            if ioctl(sock.fileno(), 0x9800000C, ctypes.byref(disabled), ctypes.sizeof(disabled),
+                     None, 0, ctypes.byref(returned), None, None):
+                raise OSError("Unable to disable Windows UDP connection reset")
+        sock.setblocking(False)
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def simplify_inter_robot_contacts(arena, roster):
+    """Use one torso collider per robot instead of 87 mesh pairs per robot."""
+    model = arena.model
+    colliding = (model.geom_contype | model.geom_conaffinity) != 0
+    roots = model.body_rootid[model.geom_bodyid]
+    robot_roots = [model.body(prefix + "torso_1").id for prefix in roster]
+    ball_root = model.body("soccer_ball").id
+    detailed_bits = sum(1 << (3 + i) for i in range(len(roster)))
+    other = colliding & ~np.isin(roots, robot_roots) & (roots != ball_root)
+    model.geom_contype[other] = 2
+    model.geom_conaffinity[other] = 1 | 4 | detailed_bits
+    ball = colliding & (roots == ball_root)
+    model.geom_contype[ball] = 4
+    model.geom_conaffinity[ball] = 1 | 2 | detailed_bits
+    for i, root in enumerate(robot_roots):
+        ids = np.flatnonzero(colliding & (roots == root))
+        bit = 1 << (3 + i)
+        model.geom_contype[ids] = bit
+        model.geom_conaffinity[ids] = bit | 2 | 4
+        torso = [g for g in ids if model.geom_bodyid[g] == root]
+        proxy = max(torso, key=lambda g: float(np.prod(model.geom_size[g])))
+        model.geom_type[proxy] = mujoco.mjtGeom.mjGEOM_SPHERE
+        model.geom_size[proxy] = (.11, 0, 0)
+        model.geom_pos[proxy] = (0, 0, 0)
+        model.geom_rgba[proxy, 3] = 0
+        model.geom_group[proxy] = 5
+        model.geom_contype[proxy] = 1
+        model.geom_conaffinity[proxy] = 1 | 2 | 4
+    qpos = arena.data.qpos.copy()
+    qvel = arena.data.qvel.copy()
+    act = arena.data.act.copy()
+    ctrl = arena.data.ctrl.copy()
+    mocap_pos = arena.data.mocap_pos.copy()
+    mocap_quat = arena.data.mocap_quat.copy()
+    mujoco.mj_setConst(model, arena.data)
+    arena.data.qpos[:] = qpos
+    arena.data.qvel[:] = qvel
+    arena.data.act[:] = act
+    arena.data.ctrl[:] = ctrl
+    arena.data.mocap_pos[:] = mocap_pos
+    arena.data.mocap_quat[:] = mocap_quat
+    mujoco.mj_forward(model, arena.data)
 
 
 async def play(window, args):
@@ -20,9 +96,32 @@ async def play(window, args):
     programs = dict(zip(roster, args.programs))
     arena = Match(roster=roster, programs=programs, spectators=args.field == "spectators",
                   field_style=args.field if args.field in ("large","stripes") else "solid")
+    # A separate process owns the camera OpenGL context. The renderer can hold
+    # Python's GIL for seconds on software GL, so a thread is not sufficient.
+    arena.camera_worker = None
+    arena.camera_workers = {}
+    camera_files = None
+    if all(program == "manual" for program in programs.values()):
+        simplify_inter_robot_contacts(arena, roster)
+        camera_files = tempfile.TemporaryDirectory(prefix="roki-camera-")
+        model_path = str(Path(camera_files.name) / "match.mjb")
+        mujoco.mj_saveModel(arena.model, model_path)
+        arena.renderer.close()
+        arena.renderer = None
+        try:
+            for i, prefix in enumerate(roster):
+                arena.camera_workers[prefix] = CameraWorker(
+                    arena, model_path, args.ip, args.port, args.seconds, viewer=i == 0)
+        except Exception:
+            for worker in arena.camera_workers.values():
+                worker.close()
+            camera_files.cleanup()
+            raise
+        arena.camera_worker = arena.camera_workers[roster[0]]
+        glfw.hide_window(window)
     glfw.make_context_current(window)
-    ctx = mujoco.MjrContext(arena.model, mujoco.mjtFontScale.mjFONTSCALE_150)
-    scene = mujoco.MjvScene(arena.model, maxgeom=6000)
+    ctx = None if arena.camera_worker else mujoco.MjrContext(arena.model, mujoco.mjtFontScale.mjFONTSCALE_150)
+    scene = None if arena.camera_worker else mujoco.MjvScene(arena.model, maxgeom=6000)
     cam, opt = mujoco.MjvCamera(), mujoco.MjvOption()
     cam.lookat[:] = (0, 0, .15)
     cam.azimuth, cam.elevation, cam.distance = 100, -42, arena.settings["viewer"]["distance_m"]
@@ -34,14 +133,25 @@ async def play(window, args):
         for i,prefix in enumerate(HOME+AWAY):
             if programs.get(prefix) == "manual":
                 endpoint = PlayerPort(names[i],by_prefix[prefix])
-                await asyncio.get_running_loop().create_datagram_endpoint(
-                    lambda endpoint=endpoint:endpoint, local_addr=(args.ip,args.port+i))
+                sock = match_socket(args.ip, args.port+i)
+                try:
+                    await asyncio.get_running_loop().create_datagram_endpoint(
+                        lambda endpoint=endpoint:endpoint, sock=sock)
+                except Exception:
+                    sock.close()
+                    raise
                 ports.append(endpoint)
     except OSError:
         for endpoint in ports:
             await endpoint.close()
-        ctx.free()
-        arena.renderer.close()
+        if ctx is not None:
+            ctx.free()
+        for worker in arena.camera_workers.values():
+            worker.close()
+        if camera_files:
+            camera_files.cleanup()
+        if arena.renderer:
+            arena.renderer.close()
         raise
     print("MATCH READY", args.home, args.away, list(programs.values()),
           [(endpoint.ip, endpoint.port) for endpoint in ports], flush=True)
@@ -72,8 +182,12 @@ async def play(window, args):
     glfw.set_key_callback(window, key)
     tasks = [asyncio.create_task(arena.player(*player)) for player in arena.players
              if programs.get(player[0].prefix) != "manual"]
+    profile = os.environ.get("ROKI_SERVER_PROFILE") == "1"
+    profile_ticks = 0
+    profile_times = [0., 0., 0.]
     try:
         while not restart and not glfw.window_should_close(window):
+            tick_start = time.perf_counter()
             glfw.poll_events()
             if pending is not None and pending.done():
                 try:
@@ -83,9 +197,18 @@ async def play(window, args):
                 except Fault as exc:
                     status = str(exc)
                 pending = None
+            for endpoint in ports:
+                endpoint.tick()
+            if arena.camera_worker:
+                for worker in arena.camera_workers.values():
+                    worker.tick()
+                for pressed in arena.camera_worker.keys:
+                    key(None, pressed, 0, glfw.PRESS, 0)
+                arena.camera_worker.keys.clear()
+                if arena.camera_worker.closed:
+                    glfw.set_window_should_close(window, True)
+            before_advance = time.perf_counter()
             if not finished():
-                for endpoint in ports:
-                    endpoint.tick()
                 arena.advance()
                 for wake, future in arena.waiters:
                     if wake <= arena.data.time + 1e-8 and not future.done():
@@ -94,10 +217,24 @@ async def play(window, args):
                 for task in tasks:
                     if task.done():
                         task.result()
-            elif args.check:
+            after_advance = time.perf_counter()
+            if profile:
+                profile_times[0] += before_advance - tick_start
+                profile_times[1] += after_advance - before_advance
+                profile_ticks += 1
+                if profile_ticks == 100:
+                    print("SERVER PROFILE endpoint+camera/physics", [
+                        round(t/profile_ticks*1000, 1) for t in profile_times[:2]
+                    ], "sim_time", round(arena.data.time, 2), flush=True)
+                    profile_ticks = 0
+                    profile_times = [0., 0., 0.]
+            if args.check and finished():
                 print("FINISH", arena.data.time, [(w.prefix, type(s).__name__, g.info["phase"], w.x, w.y)
                                                   for w,g,s,_ in arena.players], flush=True)
                 break
+            if arena.camera_worker:
+                await asyncio.sleep(.001 if args.check else .015)
+                continue
             if software_gl and not finished() and arena.data.time < next_draw:
                 await asyncio.sleep(.001)
                 continue
@@ -126,8 +263,14 @@ async def play(window, args):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         glfw.make_context_current(window)
-        ctx.free()
-        arena.renderer.close()
+        if ctx is not None:
+            ctx.free()
+        for worker in arena.camera_workers.values():
+            worker.close()
+        if camera_files:
+            camera_files.cleanup()
+        if arena.renderer:
+            arena.renderer.close()
     return restart
 
 
@@ -136,6 +279,7 @@ async def run(args):
     try:
         window = glfw.create_window(1000, 720, f"Roki Football | {args.home} vs {args.away}", None, None)
         if not window and sys.platform == "win32" and os.environ.get("ROKI_SOFTWARE_GL") != "1":
+            print("OpenGL fallback:", initialized, glfw.get_error(), flush=True)
             glfw.terminate()
             result = subprocess.run([sys.executable, "-I", "-B", *sys.argv],
                                     stdout=sys.stdout, stderr=sys.stderr,
@@ -164,4 +308,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if len(args.programs) != args.home + args.away or not 1 <= args.port <= 65530:
         parser.error("Choose one controller per robot. Base port must be 1..65530.")
-    asyncio.run(run(args))
+    # On Windows the proactor queues each RTP datagram behind the previous
+    # completion. A keyframe can delay heartbeat replies on the shared socket.
+    # Selector UDP writes go straight to the nonblocking socket.
+    if sys.platform == "win32":
+        with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+            runner.run(run(args))
+    else:
+        asyncio.run(run(args))

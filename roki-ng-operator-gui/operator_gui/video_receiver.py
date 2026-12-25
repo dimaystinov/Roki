@@ -5,6 +5,7 @@ import threading
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QImage
+from .transport import SESSION_RTP
 
 
 def receiver_description(info, decoder, latency):
@@ -100,6 +101,8 @@ class MediaWorker(QObject):
             self.pipeline.get_by_name("frames").connect("new-sample", self.sample)
             # Let GStreamer allocate and own the socket on every platform.
             network = self.pipeline.get_by_name("network")
+            address = "127.0.0.1" if info.get("session_rtp") == SESSION_RTP else "0.0.0.0"
+            network.set_property("address", address)
             network.set_property("port", info["rtp_port"])
             if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
                 raise RuntimeError("GStreamer отказался запустить приёмник")
@@ -118,7 +121,7 @@ class MediaWorker(QObject):
             self.previous_counts = (0, 0, 0)
             self.previous_check = time.monotonic()
             self.last_diagnosis = None
-            self.log.emit("INFO", f"Приёмник слушает UDP 0.0.0.0:{port}, декодер {settings['decoder']}")
+            self.log.emit("INFO", f"Приёмник слушает UDP {address}:{port}, декодер {settings['decoder']}")
             self.ready.emit(port)
         except Exception as exc:
             self.error.emit(str(exc))
