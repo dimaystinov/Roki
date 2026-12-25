@@ -33,13 +33,17 @@ async def measure(case, directory, params, yaw_deg=0., fall_deg=90.):
         w.advance(.02)
     start = (w.x,w.y,w.yaw)
     low = w.data.qpos[2]
+    min_up = 1.
+    peak_z = low
     samples = []
     fall = False
     original = w.advance
     def step(dt):
-        nonlocal low, fall
+        nonlocal low, fall, min_up, peak_z
         original(dt)
         q = w.data.qpos
+        min_up = min(min_up, float(1 - 2*(q[4]**2 + q[5]**2)))
+        peak_z = max(peak_z, float(q[2]))
         low = min(low, float(q[2]))
         fall |= q[2]<.17 or (1-2*(q[4]**2+q[5]**2)) < .5
         body = g.football_body
@@ -87,6 +91,7 @@ async def measure(case, directory, params, yaw_deg=0., fall_deg=90.):
                     yaw_rad=sim.wrap(w.yaw-start[2]),min_z_m=low,fall=bool(fall),error=error,
                     final_upright=bool(w.data.qpos[2]>.17 and 1-2*sum(w.data.qpos[4:6]**2)>.5),
                     spawn_yaw_deg=yaw_deg,fixture_tilt_deg=fall_deg,
+                    min_up=min_up,peak_z_m=float(peak_z),
                     final_z_m=float(w.data.qpos[2]),final_up=float(1-2*sum(w.data.qpos[4:6]**2)),
                     job=job,odometry=g.odometry.state(),time_s=w.data.time,
                     columns=['t','x','y','yaw','z','stage','progress'],samples=samples)

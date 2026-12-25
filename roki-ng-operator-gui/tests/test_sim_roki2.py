@@ -103,6 +103,10 @@ class SimRoki2Tests(unittest.TestCase):
                     self.assertTrue(result["job"]["posture_verified"])
                     self.assertGreater(result["final_z_m"], .25)
                     self.assertGreater(result["final_up"], .95)
+                    if case == "get_up_back":
+                        # A backflip can also end upright. Check the entire motion.
+                        self.assertGreater(result["min_up"], -.35)
+                        self.assertLess(result["peak_z_m"], .33)
 
     def test_ball_spawn_uses_named_free_joint(self):
         settings = sim.load_settings(sim.SETTINGS)
