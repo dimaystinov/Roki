@@ -246,7 +246,9 @@ class Streams(QObject):
         revisions = dict(self.revisions)
         def loaded(items):
             if not all(isinstance(s, dict) and isinstance(s.get("name"), str)
-                       and isinstance(s.get("settings"), dict) and isinstance(s.get("controls"), dict)
+                       and isinstance(s.get("title", s["name"]), str)
+                       and isinstance(s.get("settings", {}), dict)
+                       and isinstance(s.get("controls", {}), dict)
                        for s in items):
                 raise ValueError("Некорректное описание видеовыхода")
             names = [s["name"] for s in items]

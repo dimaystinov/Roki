@@ -4,6 +4,8 @@ Roki FPV — пульт оператора для камеры, параметр
 
 **[Скачать выпуск для macOS и Windows](https://github.com/dimaystinov/Roki/releases/latest)** · **[Статья о 20 калибровках](docs/calibration/Инструкция-по-калибровке.md)** · **[Видео MP4 с русской озвучкой, 8 мин 7 с](https://github.com/dimaystinov/Roki/releases/download/fpv-calibration-2026.11.26/Roki-Calibration-RU.mp4)**
 
+[Сервер матча 3 × 3 для Linux](roki-ng-operator-gui/packaging/game/linux-server/README.md) · [Подключение игроков](docs/Match-server-RU.md)
+
 ## Отдельный Operator NG Ягубова
 
 В готовые сборки включены **Update-Operator-NG** и **Run-Operator-NG**. Updater устанавливает актуальный интерфейс Ягубова отдельно, проверяет запуск и позволяет откатиться. Ваш FPV Roki и его настройки не заменяются. [Инструкция и ограничения](docs/Operator-NG-updater.md).
@@ -38,8 +40,8 @@ conda activate fpv-roki-build
 
 | Платформа | Установка и запуск |
 |---|---|
-| macOS 26, Apple Silicon | Распакуйте [архив macOS arm64](https://github.com/dimaystinov/Roki/releases/download/fpv-calibration-2026.11.26/FPV-Roki-macOS-arm64.zip), перенесите **FPV Roki.app** в «Программы» и откройте. Сборка имеет локальную подпись. |
-| Windows x64 | Распакуйте **весь** [архив Windows x64](https://github.com/dimaystinov/Roki/releases/download/fpv-calibration-2026.11.26/FPV-Roki-windows-x64.zip). Откройте **FPV Roki/FPV Roki.exe** либо запустите приложенный **Install-FPV-Roki.ps1** для установки в профиль пользователя. |
+| macOS 26, Apple Silicon | Распакуйте [архив macOS arm64](https://github.com/dimaystinov/Roki/releases/download/fpv-1.2.0/FPV-Roki-macOS-arm64.zip), перенесите **FPV Roki.app** в «Программы» и откройте. Сборка имеет локальную подпись. |
+| Windows x64 | Распакуйте **весь** [архив Windows x64](https://github.com/dimaystinov/Roki/releases/download/fpv-1.2.0/FPV-Roki-windows-x64.zip). Откройте **FPV Roki/FPV Roki.exe** либо запустите приложенный **Install-FPV-Roki.ps1** для установки в профиль пользователя. |
 
 Во вкладке **Подключение** укажите адрес головы. Для прямого Ethernet в этой конфигурации используется `172.30.0.1`, порт `8093`. Нажмите **Подключить**. Для запуска остановленной камеры и изменения параметров нажмите **Получить управление**. Откройте **Стримы → Запросить видеовыходы → Камера → Смотреть**. Для симулятора укажите адрес машины, где работает MuJoCo, и порт `8094`. При запуске на том же компьютере адрес — `127.0.0.1`.
 

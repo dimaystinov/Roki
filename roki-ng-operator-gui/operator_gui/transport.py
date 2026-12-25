@@ -296,8 +296,18 @@ class Transport(QObject):
             if (type(heartbeat) is not int or type(timeout) is not int
                     or not 100 <= heartbeat <= 5000 or not heartbeat * 2 <= timeout <= 30000):
                 raise ValueError("Invalid heartbeat settings")
+            # Firmware identifies the control owner by endpoint, older peers by IP.
+            address = body.get("operator_address", body.get("operator_ip"))
+            if not isinstance(address, str):
+                raise ValueError("Missing operator address")
+            host, separator, port = address.partition(":")
+            owner = str(ipaddress.IPv4Address(host))
+            if separator:
+                if not port.isdecimal() or not 1 <= int(port) <= 65535:
+                    raise ValueError("Invalid operator port")
+                owner = f"{owner}:{int(port)}"
             self.pending.pop(ident)
-            self.operator_ip = str(ipaddress.IPv4Address(body["operator_ip"]))
+            self.operator_ip = owner
             self.phase = "connected"
             self.heartbeat_seconds, self.timeout_seconds = heartbeat / 1000, timeout / 1000
             self.last_rx = time.monotonic()

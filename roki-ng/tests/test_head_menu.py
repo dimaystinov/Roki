@@ -74,16 +74,20 @@ def test_key_press_not_hold_or_power():
         h = Harness()
         buttons = HeadButtons(h.menu, lambda *a: None)
         def event(code, value):
-            buttons.event(SimpleNamespace(type=1, code=code, value=value))
+            buttons.event(SimpleNamespace(type=1, code=code, value=value, timestamp=lambda: 1.))
         event(183, 1)
         event(183, 2)
         event(116, 1)
+        await asyncio.sleep(0)
         event(183, 0)
         assert buttons.bank[0] == "Simple football" and not h.calls
         event(185, 1)
         assert h.spoken[-1] == "Center" and not h.calls
         await asyncio.sleep(.55)
         assert h.spoken[-1] == "Center later"
+        event(185, 0)
+        assert not h.calls
+        event(185, 1)
         event(185, 0)
         await h.menu.action
         assert ("game.start", {"strategy":"simple_football", "entry":"center", "delay_seconds":10}) in h.calls
@@ -360,7 +364,7 @@ def test_reload_button_never_reaches_game_navigation():
     h.menu.game_active, h.menu.job = True, "game1"
     buttons = HeadButtons(h.menu, lambda *a: None)
     for value in (1, 2, 0):
-        buttons.event(SimpleNamespace(type=1, code=184, value=value))
+        buttons.event(SimpleNamespace(type=1, code=184, value=value, timestamp=lambda: 1.))
     assert not h.calls and not buttons.hold_tasks and not h.spoken
 
 
@@ -396,4 +400,24 @@ def test_head_menu_follows_gui_game_and_does_not_treat_it_as_manual_test():
         h.menu.hold('back')
         await h.menu.action
         assert h.calls == [('game.pickup', {})]
+    asyncio.run(run())
+
+@pytest.mark.parametrize('hold,settings', [(0, dict(delay_seconds=0)),
+    (.6, dict(delay_seconds=30, wait_full_delay=True))])
+def test_confirmed_button_starts_simple_football_once(hold, settings):
+    async def run():
+        h = Harness()
+        buttons = HeadButtons(h.menu, lambda *args: None)
+        buttons.event(SimpleNamespace(type=1, code=185, value=1))
+        await asyncio.sleep(hold)
+        for value in (2, 0, 0):
+            buttons.event(SimpleNamespace(type=1, code=185, value=value))
+        assert not h.calls
+        assert "Press three" in h.spoken[-1]
+        for value in (1, 2, 2, 0, 0):
+            buttons.event(SimpleNamespace(type=1, code=185, value=value))
+        await h.menu.action
+        assert [args for op, args in h.calls if op == 'game.start'] == [
+            dict(strategy='simple_football', entry='center', **settings)]
+        buttons.close()
     asyncio.run(run())

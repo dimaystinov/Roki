@@ -1330,3 +1330,25 @@ def test_simple_football_continues_and_restarts_camera_after_outage(tmp_path, er
         finally:
             await game.stop()
     asyncio.run(run())
+
+def test_simple_football_fixed_wait_precedes_all_motion(tmp_path, monkeypatch):
+    import roki_ng.supervisor.game.game as module
+    now = [time.monotonic()]
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: now[0],
+        monotonic_ns=time.monotonic_ns, clock_gettime_ns=time.clock_gettime_ns, CLOCK_BOOTTIME=getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)))
+    async def run():
+        game, s, session = setup(tmp_path)
+        prepared = []
+        async def prepare(*args):
+            prepared.append(now[0])
+            return False
+        game._prepare = prepare
+        await game.start(session, dict(strategy='simple_football', entry='center', delay_seconds=30, wait_full_delay=True))
+        await until(lambda: game.state()['phase'] == 'start_later')
+        now[0] += 29.9
+        await asyncio.sleep(.06)
+        assert not prepared and not game.simple.kickoff_pending
+        now[0] += .2
+        await until(lambda: bool(prepared))
+        await game.stop()
+    asyncio.run(run())

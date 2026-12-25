@@ -1,0 +1,57 @@
+--- a/roki-ng-operator-gui/scripts/arena_control.py
++++ b/roki-ng-operator-gui/scripts/arena_control.py
+@@ -10,6 +10,7 @@
+     def __init__(self, name, game):
+         self.name, self.game = name, game
+         self.peer = self.owner = self.task = self.drive = None
++        self.power_rate = self.power_seq = self.next_power = 0
+         self.last_seen = 0.
+         self.mode = "IDLE"
+         self.seq = -1
+@@ -37,8 +38,15 @@
+         now = time.monotonic()
+         if self.peer and now-self.last_seen > 2:
+             self.release()
++            self.power_rate = 0
+             self.peer = None
+             self.cache.clear()
++        if self.peer and self.power_rate and now >= self.next_power:
++            self.power_seq += 1
++            self.next_power = now + 1/self.power_rate
++            sample = dict(topic="body.power", subscription="body.power", sequence=self.power_seq,
++                          valid=False, age_ms=0, data={"simulated":True})
++            self.transport.sendto(pack(envelope("sample","data.sample",sample)), self.peer)
+         self.video.tick()
+         if self.drive and self.mode == "MANUAL" and now-self.drive[0] < .35 and not self.busy:
+             _,x,y,yaw = self.drive
+@@ -86,6 +94,7 @@
+                 if self.peer != addr:
+                     self.release()
+                     self.cache.clear()
++                    self.power_rate = 0
+                     self.seq = -1
+                 self.peer = addr
+                 self.last_seen = time.monotonic()
+@@ -124,7 +133,21 @@
+             items = ["system.status", *OPS]
+             return dict(items=items[start:start+size], next_offset=start+size if start+size<len(items) else None)
+         if op in OPS:
+-            return self.video.command(op,b,addr[0],self.owner)
++            result = self.video.command(op,b,addr[0],self.owner)
++            if op == "videostream.subscribe":
++                print(f"{self.name} camera RTP destination {addr[0]}:{b['rtp_port']}", flush=True)
++            return result
++        if op == "data.subscribe":
++            if b.get("topic") != "body.power":
++                raise Fault("not_supported","Unknown match telemetry topic")
++            self.power_rate = number(b,"rate_hz",1,.2,1)
++            self.power_seq = self.next_power = 0
++            return dict(subscription_id="body.power",rate_hz=self.power_rate)
++        if op == "data.unsubscribe":
++            if b.get("subscription_id") != "body.power":
++                raise Fault("not_found","Unknown telemetry subscription")
++            self.power_rate = 0
++            return dict(subscription_id="body.power")
+         if op == "data.snapshot" and b.get("topic") == "motion.state":
+             head = dict(zip(("pan","tilt"),self.game.world.head_targets))
+             return dict(topic="motion.state",valid=True,age_ms=0,data=dict(head=head))

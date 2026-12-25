@@ -381,3 +381,30 @@ def test_football_arms_stay_forward_through_pose_and_do_not_override_legs(body):
     assert arms[4, 1] < 7500 < arms[4, 2]
     assert drain == ('drain',)
     assert [(v.Id, v.Data) for v in legs[1]] == [(1, arms[1, 1]), (8, 7200)]
+
+
+def test_football_jump_holds_existing_arm_targets_through_landing(body):
+    targets = [SimpleNamespace(Id=j, Sio=bus, Data=8000)
+               for bus in (1, 2) for j in (1, 2, 3, 4, 8, 11, 14)]
+    plan = [('servo', targets, 8, 7)] * 2
+    flight, landing = body._guard_football_arms(plan, lowered=True)
+    for frame in (flight, landing):
+        assert [(v.Id, v.Sio, v.Data) for v in frame[1]] == [(8, 1, 8000), (8, 2, 8000)]
+        assert frame[2:] == (8, 7)
+
+
+def test_calibrated_jump_lowers_arms_before_leg_commands(body):
+    arms = [SimpleNamespace(Id=j, Sio=b, Data=7512) for j in range(1, 5) for b in (1, 2)]
+    body.jump_arm_pose = arms
+    leg = SimpleNamespace(Id=8, Sio=1, Data=7300)
+    frame = ('servo', [leg, arms[0]], 6, 5)
+    assert list(body._guard_football_arms([frame], lowered=True)) == [
+        ('servo', arms, 15, 14), ('drain',), ('servo', [leg], 6, 5)]
+
+
+def test_football_landing_preparation_preserves_jump_arm_pose(body):
+    body.football_arms = True
+    for op, lowered in [('game.jump', True), ('motion.pose', True), ('game.head', True), ('game.walk', False)]:
+        body._start(op, iter(()))
+        assert body.jump_arms_lowered is lowered
+        body._finish('completed')

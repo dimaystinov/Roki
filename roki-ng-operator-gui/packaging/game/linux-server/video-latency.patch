@@ -1,0 +1,43 @@
+--- a/roki-ng-operator-gui/scripts/arena_video.py
++++ b/roki-ng-operator-gui/scripts/arena_video.py
+@@ -29,7 +29,7 @@
+         return dict(name="camera", title="Камера игрока", state="running" if live else "stopped",
+                     available=True, subscribed=live, receivers=int(live), ssrc=self.ssrc,
+                     error=self.error, producer=dict(requested=live, publishing=live and self.frames > 0),
+-                    settings=dict(width=800, height=650, fps=10, bitrate=1000000),
++                    settings=dict(width=800, height=650, fps=25, bitrate=2000000),
+                     controls={k:dict(type="int", fixed=True) for k in ("width","height","fps","bitrate")})
+ 
+     def command(self, op, body, ip, owner):
+@@ -47,11 +47,11 @@
+             self.ssrc = secrets.randbelow(2**30)+1
+             try:
+                 self.output = av.open(f"rtp://{ip}:{port}?pkt_size=1200", "w", format="rtp",
+-                                      options={"ssrc":str(self.ssrc), "payload_type":"96"})
+-                self.track = self.output.add_stream("libx264", rate=10)
++                                      options={"ssrc":str(self.ssrc), "payload_type":"96", "flush_packets":"1"})
++                self.track = self.output.add_stream("libx264", rate=25)
+                 self.track.width, self.track.height = 800,650
+                 self.track.pix_fmt = "yuv420p"
+-                self.track.bit_rate = 1000000
++                self.track.bit_rate = 2000000
+                 self.track.codec_context.thread_count = 1
+                 self.track.options = {"preset":"ultrafast", "tune":"zerolatency",
+                                       "x264-params":"repeat-headers=1:keyint=10:scenecut=0"}
+@@ -68,13 +68,12 @@
+ 
+     def tick(self):
+         now = time.monotonic()
+-        if not self.output or now < self.next_frame or self.world.data.time < self.next_sim_frame:
++        if not self.output or now < self.next_frame:
+             return
+-        self.next_frame = now + .1
+-        self.next_sim_frame = self.world.data.time + .1
++        self.next_frame = max(now, self.next_frame + 1/25) if self.next_frame else now + 1/25
+         try:
+             frame = av.VideoFrame.from_ndarray(self.world.render(), format="bgr24")
+-            frame.pts, frame.time_base = self.frames, Fraction(1,10)
++            frame.pts, frame.time_base = self.frames, Fraction(1,25)
+             for packet in self.track.encode(frame):
+                 self.output.mux(packet)
+             self.frames += 1

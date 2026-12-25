@@ -369,3 +369,13 @@ def test_live_approach_updates_next_cycle_until_camera_confirms_target(tmp_path)
     assert len(orders) == 2 and all(o.right for o in orders)
     assert orders[0].side > 0 > orders[1].side
     assert all(o.step > 0 for o in orders)
+
+
+def test_pursuit_uses_opening_ramp_and_requested_distance(tmp_path):
+    p = Parameters(tmp_path).values
+    opening = list(legacy.placed_ride(p,-1))
+    stride = legacy.yields(p)[1]
+    distance = sum(o.step for o in opening)*stride/64/1000
+    orders = list(legacy.pursuit(p,distance,0.,0.))
+    assert [o.step for o in orders] == pytest.approx([o.step for o in opening])
+    assert all(o.side == 0 for o in orders)

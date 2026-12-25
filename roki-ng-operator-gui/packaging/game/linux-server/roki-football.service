@@ -1,0 +1,11 @@
+[Unit]
+Description=Roki Football match control and simulator
+[Service]
+WorkingDirectory=%h/roki-football
+ExecStart=%h/roki-football/server-src/target/release/roki-football-server
+Environment=MUJOCO_GL=egl
+Environment=PYOPENGL_PLATFORM=egl
+Restart=on-failure
+UMask=0077
+[Install]
+WantedBy=default.target

@@ -1,0 +1,8 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Журнал Roki FPV</title><style>body{background:#111917;color:#eff4ef;font:16px system-ui;margin:2rem}a{color:#addbb6}pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}.error{color:#ffb6a8}select{font:inherit}</style><a href="/">Назад к матчу</a><h1>Журнал Roki FPV</h1><label>Игрок <select id="port"><option value="">Все игроки</option></select></label><p id="state"></p><pre id="records"></pre><script>
+const sel=document.querySelector('#port'),state=document.querySelector('#state'),out=document.querySelector('#records');
+const roles=['Наш нападающий','Наш вратарь','Наш второй нападающий','Нападающий соперника','Вратарь соперника','Второй нападающий соперника'];
+function add(port,title){if(![...sel.options].some(o=>o.value===String(port)))sel.add(new Option(title,String(port)))}
+async function load(){try{const p=sel.value,r=await fetch('/api/fpv-logs?'+(p?'port='+p:''),{cache:'no-store'});if(!r.ok)throw Error();const rows=await r.json();if(sel.value!==p)return;
+state.textContent=rows.length?'Последние записи · '+rows.length:'Сообщений пока нет';out.textContent=rows.map(x=>{add(x.port,'UDP '+x.port);return new Date(x.received_ms).toLocaleString('ru-RU')+'  '+x.level+'  '+x.ip+' → игрок '+x.port+'  '+x.message}).join('\n')
+}catch{state.textContent='Не удалось прочитать журнал'}}async function init(){try{const {cfg}=await(await fetch('/status')).json();roles.forEach((v,i)=>add(cfg.port+i,v+' · '+(cfg.port+i)))}finally{load();setInterval(load,3000)}}sel.onchange=load;init()
+</script></html>

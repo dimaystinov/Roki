@@ -148,7 +148,7 @@ def test_opening_near_foot_continues_walking_without_jump(tmp_path):
     assert commands(game)[0][1]['kind'] == 'approach'
 
 
-def test_ball_behind_toe_is_not_kicked_or_jumped_over(tmp_path):
+def test_fresh_visible_ball_at_toe_overrides_short_projected_range(tmp_path):
     strategy, game = harness(tmp_path, ball=(.066, -.063), delay=0)
     strategy.kickoff_pending = False
     strategy.kickoff_heading_done = True
@@ -156,8 +156,8 @@ def test_ball_behind_toe_is_not_kicked_or_jumped_over(tmp_path):
         {'leg': 'right', 'aligned': True, 'gap_ratio': .3,
          'ball_rect': [0, 0, 10, 10], 'tips': [[0, 0, 0, 0], [0, 0, 0, 0]]}}
     asyncio.run(strategy.step())
-    assert game.info['kick_setup']['in_reach'] is False
-    assert not commands(game)
+    assert game.info['kick_setup']['in_reach'] is True
+    assert [op for op, _ in commands(game)] == ['motion.kick']
 
 
 def test_soft_kick_reobserves_after_leaving_walk_crouch(tmp_path):
@@ -1040,22 +1040,23 @@ def test_confirmed_opening_pass_leaves_circle_in_one_walk(tmp_path, lateral):
     strategy.kickoff_pending = False
     strategy.placed_ball_reference = (.1, -.05)
     game._prepare = AsyncMock(return_value=True)
-    scene = dict(ball=(.50, lateral), received=time.monotonic(), confirmed=True,
+    scene = dict(ball=(.70, lateral), received=time.monotonic(), confirmed=True,
                  valid=True, pose_id=strategy.pose_id, parts=[])
-    game._call.return_value = scene
+    strategy.look = AsyncMock(return_value=scene)
     asyncio.run(strategy.step())
     assert not strategy.opening_touch_required and strategy.placed_ball_reference is None
     [(op, args)] = commands(game)
-    assert op == 'game.walk'
-    x = args['distance_m'] * math.cos(args['course'])
-    y = args['distance_m'] * math.sin(args['course'])
-    assert math.hypot(x-.10, y+.05) > strategy.p['field.geometry']['circle_diameter']/2
+    assert op == 'game.jump' and args['direction'] == ('turn_left' if lateral > 0 else 'turn_right')
+    strategy.last_scene = dict(confirmed=True, received=time.monotonic())
+    asyncio.run(strategy.attack_after_pass((.70, .01), []))
+    op,args = commands(game)[-1]
+    assert op == 'game.walk' and args['course'] == 0 and args['distance_m'] == .40
 
 
 def test_kickoff_chase_avoids_blocked_lanes(tmp_path):
     strategy, game = harness(tmp_path)
     obstacle = dict(kind='obstacle', points=[(.25, 0.)], radius=.12)
-    asyncio.run(strategy.follow_kickoff((.5,0.), (.1,0.), {'parts':[obstacle]}))
+    asyncio.run(strategy.approach_visible_ball((.5,0.), {'parts':[obstacle]}))
     assert not commands(game)
 
 
@@ -1200,6 +1201,34 @@ def test_missing_image_after_opening_resumes_pursuit_without_claiming_contact(tm
     asyncio.run(strategy.check_opening_kick(game.revision))
     assert strategy.kick_check is None and strategy.placed_ball_reference == (.12,-.05)
     assert game.info['phase'] == 'simple_kick_unconfirmed'
+
+
+def test_opening_jump_reacquires_and_repeats_without_rewalking(tmp_path):
+    strategy, game = harness(tmp_path)
+    strategy.p['game.simple_football.opening_strike'] = 'jump'
+    strategy.kick_check = (None, None, 50, 50)
+    scene = dict(confirmed=True, received=time.monotonic(), ball=(.12,-.05), parts=[])
+    strategy.look = AsyncMock(return_value=scene)
+    strategy.strike = AsyncMock(return_value=True)
+    asyncio.run(strategy.check_opening_kick(game.revision))
+    strategy.strike.assert_awaited_once()
+    assert strategy.kick_check[1] == scene['ball']
+
+
+def test_sideways_miss_after_jump_realigns_then_retries(tmp_path):
+    strategy, game = harness(tmp_path)
+    strategy.p['game.simple_football.opening_strike'] = 'jump'
+    strategy.kick_check = (None, None, 50, 50)
+    def observation(ball):
+        return dict(confirmed=True, received=time.monotonic(), ball=ball, parts=[])
+    strategy.look = AsyncMock(side_effect=[observation((.125,-.154)), observation((.125,-.05))])
+    strategy.jump = AsyncMock(return_value=True)
+    strategy.strike = AsyncMock(return_value=True)
+    asyncio.run(strategy.check_opening_kick(game.revision))
+    assert strategy.jump.await_args.args[0] == "right"
+    assert strategy.kick_check is not None
+    asyncio.run(strategy.check_opening_kick(game.revision))
+    strategy.strike.assert_awaited_once()
 
 
 def test_no_prediction_walk_through_observed_robot(tmp_path):
@@ -1364,3 +1393,373 @@ def test_centre_arc_changes_heading_during_one_forward_gait(tmp_path, direction)
     assert all(direction*(b.heading-a.heading)>0 for a,b in zip(advance,advance[1:]))
     assert direction*(advance[-1].heading-advance[0].heading) > math.radians(45)
     strategy.place_and_pass.assert_awaited_once()
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+def test_opening_jump_uses_one_diagonal_walk_then_turns_and_strikes(tmp_path, side):
+    strategy, game = harness(tmp_path, delay=0)
+    strategy.p['game.simple_football.opening_strike'] = 'jump'
+    strategy.p['game.simple_football.kickoff_side'] = side
+    toe = strategy.p['game.soft_kick.right.toe_x_mm']
+    side_mm = strategy.p['game.kick_offset_mm'] + strategy.p['game.soft_kick.right.outward_trim_mm']
+    strategy.look = AsyncMock(return_value=dict(received=time.monotonic(), confirmed=True,
+        ball=((toe + 10)/1000 + strategy.p['game.ball_diameter_m']/2, -side_mm/1000)))
+    asyncio.run(strategy.placed_kickoff())
+    moves = commands(game)
+    arc, = [args for op, args in moves if op == 'game.walk']
+    assert moves.index(('game.walk', arc)) < next(i for i, (op, _) in enumerate(moves) if op == 'game.jump')
+    assert arc['kind'] == 'placed_ride'
+    from roki_ng.body.motion.legacy_game_motion import placed_ride
+    from roki_ng.body.motion.odometry import walk_delta
+    invert = -1 if side == 'left' else 1
+    assert arc['invert'] == invert
+    x = y = widest = 0.
+    for c in placed_ride(strategy.p, invert):
+        dx,dy = walk_delta(strategy.p,c.step,c.side,first=c.index==0,right_first=c.right)
+        x += math.cos(c.heading)*dx-math.sin(c.heading)*dy
+        y += math.sin(c.heading)*dx+math.cos(c.heading)*dy
+        widest = max(widest, invert*y)
+        assert dx > 0 and dy*invert > 0 and c.heading == 0.
+    assert widest > .05
+    assert .070 < invert*y < .095
+    jumps = [args['direction'] for op,args in moves if op == 'game.jump']
+    assert jumps[-1] == 'forward'
+    assert jumps[:-1] and set(jumps[:-1]) == {'turn_'+side}
+
+
+def test_visible_right_toe_overrides_minus_49mm_projection(tmp_path):
+    s, g = harness(tmp_path)
+    s.p.update({'game.simple_football.opening_strike': 'jump', 'game.ball_diameter_m': .09})
+    ball = (.046, -.035)
+    s.kick_check = (None, ball, 50, 50)
+    scene = dict(confirmed=True, received=time.monotonic(), ball=ball,
+                 foot=dict(leg='right', aligned=True, gap_ratio=-.05))
+    s.look = AsyncMock(return_value=scene)
+    s.strike = AsyncMock(return_value=True)
+    assert s.opening_ball_at_foot(scene, 50, 50)[0] == pytest.approx(-.0045)
+    asyncio.run(s.check_opening_kick(g.revision))
+    asyncio.run(s.check_opening_kick(g.revision))
+    assert s.strike.await_count == 2
+
+
+def test_opening_corrects_25mm_side_error_before_first_forward_jump(tmp_path):
+    s, g = harness(tmp_path)
+    s.p['game.simple_football.opening_strike'] = 'jump'
+    s.pending_toe_pass = (50, 50)
+    stamp = time.monotonic()
+    s.look = AsyncMock(side_effect=[dict(received=stamp, ball=(.12,-.075)),
+                                    dict(received=stamp, ball=(.12,-.05))])
+    s.jump = AsyncMock(return_value=True)
+    s.strike = AsyncMock(return_value=True)
+    asyncio.run(s.place_and_pass(g.revision))
+    assert s.jump.await_args.args[0] == 'right'
+    s.strike.assert_not_awaited()
+    asyncio.run(s.place_and_pass(g.revision))
+    s.strike.assert_awaited_once()
+
+
+def test_opening_waits_in_one_pose_for_delayed_toe_ball(tmp_path):
+    s, g = harness(tmp_path)
+    s.pending_toe_pass = (50, 50)
+    start = time.monotonic()
+    async def detection(_, op, args=None):
+        if op != 'football.status' or time.monotonic() - start < .35:
+            return {}
+        return dict(valid=True, received=time.monotonic(), pose_id=s.pose_id, ball=None,
+                    toe_ball_sample=(.11, -.075), toe_sample=dict(leg='right', aligned=False, gap_ratio=.2))
+    g._call = AsyncMock(side_effect=detection)
+    s.jump = AsyncMock(return_value=True)
+    asyncio.run(s.place_and_pass(g.revision))
+    assert s.jump.await_args.args[0] == 'right'
+    assert s.pending_toe_pass and s.toe_view_misses == 0
+
+
+def test_nearest_ball_changes_after_kick():
+    from roki_ng.detection.ball import nearest_projected_ball
+    first, second = {'rect': [0,0,4,4]}, {'rect': [9,9,14,14]}
+    assert nearest_projected_ball([(second, (.3,.1)), (first, (.12,-.05))])[0] is first
+    assert nearest_projected_ball([(first, (.57,-.06)), (second, (.3,.1))])[0] is second
+    assert nearest_projected_ball([]) is None
+
+
+def test_blind_kickoff_follow_keeps_body_course_with_drifted_odometry(tmp_path):
+    from roki_ng.body.motion.odometry import GameOdometry
+    strategy, game = harness(tmp_path)
+    strategy.opening_touch_required = False
+    strategy.pass_centre = (.12, -.17)
+    odom = game.odometry = GameOdometry(strategy.p, 'center', 0.)
+    odom.x, odom.y, odom.yaw = -1.08, -.91, -2.34
+    strategy.walk = AsyncMock(return_value=True)
+    asyncio.run(strategy.chase_pass_segment(None, game.revision))
+    distance, bearing = strategy.walk.await_args.args
+    assert distance > 0
+    assert bearing == pytest.approx(0.)
+
+
+@pytest.mark.parametrize('axis', [-math.pi/3, math.pi/3])
+def test_kickoff_walk_follows_ball_regardless_of_goal_side(tmp_path, axis):
+    strategy, game = harness(tmp_path)
+    strategy.attack_axis = axis
+    strategy.turn = AsyncMock(return_value=False)
+    asyncio.run(strategy.approach_visible_ball((.70, 0.), {'parts': []}))
+    [(op, args)] = commands(game)
+    assert op == 'game.walk'
+    x = args['distance_m'] * math.cos(args['course'])
+    y = args['distance_m'] * math.sin(args['course'])
+    assert x == pytest.approx(.40)
+    assert y == pytest.approx(0.)
+    strategy.turn.assert_not_awaited()
+
+
+def test_rolling_ball_after_jump_walks_before_any_goal_turn(tmp_path):
+    strategy, game = harness(tmp_path)
+    strategy.attack_axis = math.pi/3
+    strategy.p['game.simple_football.opening_strike'] = 'jump'
+    strategy.kick_check = (None, (.12, -.05), 50, 50)
+    strategy.look = AsyncMock(return_value=dict(confirmed=True, received=time.monotonic(),
+                                               ball=(.34, -.21), parts=[]))
+    strategy.turn = AsyncMock()
+    asyncio.run(strategy.check_opening_kick(game.revision))
+    assert strategy.kick_check is None and not strategy.opening_touch_required
+    assert commands(game) == [('game.walk', {'kind': 'opening_follow_steps', 'distance_m': .30})]
+    strategy.turn.assert_not_awaited()
+
+
+def test_repeat_forward_jump_once_when_landing_view_is_missing(tmp_path):
+    strategy, game = harness(tmp_path)
+    strategy.p['game.simple_football.opening_strike'] = 'jump'
+    strategy.kick_check = (None, (.12, -.05), 50, 50)
+    strategy.look = AsyncMock(return_value=None)
+    asyncio.run(strategy.check_opening_kick(game.revision))
+    assert [c.args for c in strategy.look.await_args_list] == [(0, -2100), (0, -1500)]
+    [(op, args)] = commands(game)
+    assert op == 'game.jump' and args['direction'] == 'forward' and args['fraction'] == 1.
+    asyncio.run(strategy.check_opening_kick(game.revision))
+    assert len(commands(game)) == 1
+    assert strategy.kick_check is not None and strategy.placed_ball_reference is None
+    assert strategy.opening_touch_required
+    strategy.look = AsyncMock(return_value=dict(confirmed=True, received=time.monotonic(),
+                                               ball=(.46, .08), parts=[]))
+    asyncio.run(strategy.check_opening_kick(game.revision))
+    assert commands(game)[-1][0] == 'game.walk'
+    assert not strategy.opening_touch_required
+
+
+def test_unconfirmed_field_search_changes_camera_pose(tmp_path):
+    from roki_ng.body.motion.odometry import GameOdometry
+    strategy, game = harness(tmp_path)
+    odom = GameOdometry(strategy.p, 'center', 0.)
+    strategy.look = AsyncMock(return_value=None)
+    for _ in range(3):
+        asyncio.run(strategy.search_field(odom))
+    assert len({call.args for call in strategy.look.await_args_list}) >= 2
+    assert not commands(game)
+
+
+def test_recorded_post_kick_diagonal_approach(tmp_path):
+    from roki_ng.body.motion.odometry import GameOdometry
+    strategy, game = harness(tmp_path)
+    game.odometry = GameOdometry(strategy.p, 'center', 0.)
+    strategy.opening_touch_required = False
+    strategy.remember_near_ball(dict(confirmed=True, received=time.monotonic()-3.6,
+                                     ball=(.21, -.39)))
+    strategy.walk = AsyncMock(return_value=True)
+    strategy.turn = AsyncMock()
+    assert not asyncio.run(strategy.approach_ball_region())
+    strategy.walk.assert_not_awaited()
+    strategy.turn.assert_not_awaited()
+
+
+def test_near_open_play_hops_then_kicks_without_walking(tmp_path):
+    strategy, game = harness(tmp_path)
+    strategy.opening_touch_required = False
+    strategy.attack_axis = 0.
+    strategy.p['game.soft_kick.right.toe_x_mm'] = 50.
+    strategy.final_keeper_check = True
+    for x in (.26, .18, .115):
+        ball = (x, -.052)
+        strategy.last_scene = dict(confirmed=True, received=time.monotonic(), ball=ball)
+        asyncio.run(strategy.attack_after_pass(ball, []))
+    assert [op for op, _ in commands(game)] == ['game.jump', 'game.jump', 'motion.kick']
+    assert [args['direction'] for op, args in commands(game) if op == 'game.jump'] == ['forward']*2
+
+
+def test_open_play_walk_orbit_face_align_and_kick_free_window(tmp_path):
+    s, g = harness(tmp_path)
+    s.kickoff_pending = s.opening_touch_required = False
+    s.p['game.soft_kick.right.toe_x_mm'] = 50.
+    s.attack_axis = .6
+    async def see(ball, goals=()):
+        s.last_scene = dict(ball=ball, confirmed=True, received=time.monotonic(), parts=[])
+        await s.attack_after_pass(ball, goals, rechecked=True)
+    asyncio.run(see((.65, 0.)))
+    asyncio.run(see((.29, 0.)))
+    assert commands(g)[-1][1]['direction'] == 'forward'
+    asyncio.run(see((.18, 0.)))
+    assert s.orbit_face_ball
+    asyncio.run(see((.21, .045)))
+    g._imu.return_value = (.6, False)
+    asyncio.run(see((.15, -.052)))
+    goal = dict(colour=s.enemy, shootable=True, ends=[[1., -.5], [1., .5]],
+                opening_source={'occupied': [[.7, 1.]]})
+    s.p['game.simple_football.take_clear_shot'] = True
+    asyncio.run(see((.115, -.052), [goal]))
+    ops = commands(g)
+    assert [op for op, _ in ops] == ['game.walk', 'game.jump', 'game.jump', 'game.jump', 'game.jump', 'motion.kick']
+    assert [a['direction'] for op, a in ops if op == 'game.jump'] == ['forward', 'left', 'turn_left', 'forward']
+    assert ops[-1][1]['leg'] == 'right'
+
+
+@pytest.mark.parametrize('direction', ['left', 'right'])
+def test_small_lateral_request_executes_full_jump(tmp_path, direction):
+    strategy, game = harness(tmp_path)
+    asyncio.run(strategy.jump(direction, .15, alignment=True))
+    assert commands(game) == [('game.jump', dict(direction=direction, fraction=1.))]
+
+
+def test_opening_ball_ahead_of_toe_view_chased_without_repeat_jump(tmp_path):
+    s,g = harness(tmp_path)
+    s.p['game.simple_football.opening_strike'] = 'jump'
+    s.kick_check = (None, (.12,-.05), 50, 50)
+    s.look = AsyncMock(side_effect=[None, dict(ball=(.70,0.), confirmed=True, received=time.monotonic())])
+    asyncio.run(s.check_opening_kick(g.revision))
+    [(op,args)] = commands(g)
+    assert op == 'game.walk' and args['kind'] == 'opening_follow_steps'
+
+
+@pytest.mark.parametrize('error,direction', [(.65,'turn_left'), (-.65,'turn_right')])
+def test_orbit_turns_to_goal_even_when_ball_is_centred(tmp_path, error, direction):
+    s,g = harness(tmp_path)
+    s.kickoff_pending = s.opening_touch_required = False
+    s.attack_axis, s.orbit_face_ball = error, True
+    s.last_scene = dict(ball=(.20, 0.), confirmed=True, received=time.monotonic(), parts=[])
+    asyncio.run(s.attack_after_pass((.20, 0.), []))
+    [(op,args)] = commands(g)
+    assert op == 'game.jump' and args['direction'] == direction
+
+
+def test_match_orbit_turns_toward_visible_ball_on_opposite_side(tmp_path):
+    s,g = harness(tmp_path)
+    s.kickoff_pending = s.opening_touch_required = False
+    s.attack_axis, s.orbit_face_ball = math.radians(-44), True
+    ball = (.208, .097)
+    s.last_scene = dict(ball=ball, confirmed=True, received=time.monotonic(), parts=[])
+    asyncio.run(s.attack_after_pass(ball, []))
+    [(op,args)] = commands(g)
+    assert op == 'game.jump' and args['direction'] == 'turn_left'
+
+def test_visible_forward_ball_overrides_side_prediction(tmp_path):
+    strategy, game = harness(tmp_path)
+    game._prepare = AsyncMock(return_value=True)
+    strategy.landing_pan = 1100
+    strategy.look = AsyncMock(return_value=dict(ball=(.25, 0.), parts=[], received=time.monotonic()))
+    ball, _ = asyncio.run(SimpleFootball.observe(strategy))
+    assert ball == (.25, 0.)
+    assert [call.args[0] for call in strategy.look.await_args_list] == [0]
+
+
+def test_opening_follow_moves_both_feet_five_times_at_profile_maximum():
+    from roki_ng.body.motion.legacy_game_motion import opening_follow_steps
+    orders = list(opening_follow_steps({'walk.max_step_mm': 37.}))
+    assert [(c.index, c.total, c.step, c.side, c.half) for c in orders] == [
+        (i, 5, 37., 0., False) for i in range(5)]
+
+def test_open_play_ball_above_toe_view_keeps_head_centred(tmp_path):
+    strategy, game = harness(tmp_path)
+    game._prepare = AsyncMock(return_value=True)
+    strategy.opening_touch_required = False
+    strategy.near = True
+    strategy.p['game.soft_kick.right.toe_x_mm'] = 50.
+    strategy.landing_pan = 1100
+    strategy.look = AsyncMock(side_effect=[
+        dict(ball=None, parts=[], received=time.monotonic()),
+        dict(ball=(.28, 0.), parts=[], received=time.monotonic())])
+    ball, _ = asyncio.run(SimpleFootball.observe(strategy))
+    assert ball == (.28, 0.)
+    assert [c.args for c in strategy.look.await_args_list] == [
+        (0, -2100), (0, strategy.p['game.head_tilt'])]
+
+def test_missed_open_shot_rechecks_foot_before_second_strike(tmp_path):
+    s,g = harness(tmp_path)
+    s.opening_touch_required = False
+    s.attack_axis = 0.
+    s.p['game.soft_kick.right.toe_x_mm'] = 50.
+    s.final_keeper_check = True
+    for x in (.13, .109, .109):
+        ball = (x, -.052)
+        s.last_scene = dict(confirmed=True, received=time.monotonic(), ball=ball)
+        asyncio.run(s.attack_after_pass(ball, []))
+    assert [op for op,_ in commands(g)] == ['game.jump', 'motion.kick', 'motion.kick']
+    assert s.shot_retry is None
+
+def test_close_hops_keep_acquired_tilt_across_missing_frame(tmp_path):
+    s,g = harness(tmp_path)
+    g._prepare = AsyncMock(return_value=True)
+    s.opening_touch_required = False
+    s.close_ball_tilt = -1350
+    s.landing_pan = 1150
+    s.look = AsyncMock(side_effect=[None, dict(ball=(.17, .03), parts=[], received=time.monotonic())])
+    assert asyncio.run(SimpleFootball.observe(s))[0] is None
+    assert asyncio.run(SimpleFootball.observe(s))[0] == (.17, .03)
+    assert [c.args for c in s.look.await_args_list] == [(0, -1350)] * 2
+
+@pytest.mark.parametrize('direction', ['forward','backward','left','right','turn_left','turn_right'])
+def test_striker_uses_full_amplitude_for_every_jump(tmp_path, direction):
+    strategy, game = harness(tmp_path)
+    asyncio.run(strategy.jump(direction, .12))
+    assert commands(game) == [('game.jump', dict(direction=direction, fraction=1.))]
+
+@pytest.mark.parametrize('degrees,should_look', [(35, False), (10, True), (-35, False)])
+def test_stale_goal_view_waits_until_body_points_toward_goal(tmp_path, degrees, should_look):
+    s,g = harness(tmp_path)
+    s.opening_touch_required = s.kickoff_pending = False
+    s.p['game.soft_kick.right.toe_x_mm'] = 50.
+    s.attack_axis = math.radians(degrees)
+    s.keeper_aim = (0., time.monotonic()-20., None)
+    s.last_scene = dict(confirmed=True, received=time.monotonic())
+    s.observe_keeper = AsyncMock()
+    asyncio.run(s.attack_after_pass((.11, -.052), []))
+    assert bool(s.observe_keeper.await_count) == should_look
+    if not should_look:
+        assert commands(g)[0][0] == 'game.jump'
+
+@pytest.mark.parametrize('entry', ['center', 'left', 'right', 'in_play'])
+def test_match_entry_orbits_before_final_goal_glance_and_shot(tmp_path, entry):
+    s, game = harness(tmp_path, entry=entry)
+    s.opening_touch_required = s.kickoff_pending = False
+    s.attack_axis = math.radians(35)
+    s.p['game.soft_kick.right.toe_x_mm'] = 50.
+    s.observe_keeper = AsyncMock()
+    def at_ball():
+        s.last_scene = dict(ball=(.11, -.052), confirmed=True, received=time.monotonic())
+        asyncio.run(s.attack_after_pass(s.last_scene['ball'], []))
+    at_ball()
+    assert commands(game)[-1][0] == 'game.jump'
+    s.observe_keeper.assert_not_awaited()
+    game._imu.return_value = (s.attack_axis, False)
+    at_ball()
+    s.observe_keeper.assert_awaited_once()
+    at_ball()
+    assert commands(game)[-1][0] == 'motion.kick'
+    s.observe_keeper.assert_awaited_once()
+
+@pytest.mark.parametrize('left_blocked', [False, True])
+def test_open_play_detours_only_left(tmp_path, left_blocked):
+    s,g = harness(tmp_path)
+    s.opening_touch_required = False
+    s.last_scene = dict(received=time.monotonic(), frame_obstacles=[((.15, .04), .06)])
+    s.jump_corridor_blocked = lambda scene, direction, fraction: direction == 'forward' or (left_blocked and direction == 'left')
+    moved = asyncio.run(s.jump('forward', alignment=True))
+    assert moved == (not left_blocked)
+    assert commands(g) == ([] if left_blocked else [('game.jump', dict(direction='left', fraction=1.))])
+
+def test_opening_clearance_walk_uses_measured_distance(tmp_path):
+    from roki_ng.body.motion.legacy_game_motion import opening_follow_steps
+    from roki_ng.body.motion.odometry import walk_delta
+    s,_ = harness(tmp_path)
+    p = dict(s.p, **{'walk.max_step_mm': 24., 'motion.run_10_mm': 330.,
+                     'motion.run_20_mm': 660., 'motion.run_10_command_mm': 116.,
+                     'motion.run_20_command_mm': 232.})
+    orders = list(opening_follow_steps(p, .30))
+    assert all(0 < o.step <= 24 and o.side == 0 and o.heading == 0 for o in orders)
+    assert sum(walk_delta(p, o.step, first=o.index == 0)[0] for o in orders) == pytest.approx(.30)
