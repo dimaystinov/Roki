@@ -4,6 +4,12 @@ import math
 from pathlib import Path
 import sys
 
+if len(sys.argv) > 2:
+    sys.stdout = sys.stderr = open(sys.argv[2], "w", encoding="utf-8", buffering=1)
+    import faulthandler
+    faulthandler.enable()
+    print("Checking packaged runtime", sys.version)
+
 sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
 from arena_player import (HOME, AWAY, Match, PlayerPort, match_socket, mujoco,
                           resume_after_goal, simplify_inter_robot_contacts)

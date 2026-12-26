@@ -33,10 +33,11 @@ jobs:
           ROKI_SOFTWARE_GL: '1'
         run: |
           $check = 'roki-ng-operator-gui/packaging/game/check_manual_goals.py'
-          $p = Start-Process -FilePath 'Roki Football/runtime/pythonw.exe' -ArgumentList "-I -B $check `"Roki Football/game/roki-ng-operator-gui/scripts`"" -PassThru -WindowStyle Hidden -RedirectStandardOutput 'goals.log' -RedirectStandardError 'goals-errors.log'
+          $p = Start-Process -FilePath 'Roki Football/runtime/pythonw.exe' -ArgumentList "-I -B $check `"Roki Football/game/roki-ng-operator-gui/scripts`" regression.log" -PassThru -WindowStyle Hidden -RedirectStandardOutput 'goals.log' -RedirectStandardError 'goals-errors.log'
           if (-not $p.WaitForExit(240000)) { throw 'Goal test timed out' }
-          Get-Content goals.log,goals-errors.log
-          if ($p.ExitCode -ne 0 -or !(Select-String -Quiet -Path goals.log -Pattern '^PASS goals')) { throw 'Match regression test failed' }
+          Get-Content goals.log,goals-errors.log,regression.log
+          Write-Host "Exit code $($p.ExitCode)"
+          if ($p.ExitCode -ne 0 -or !(Select-String -Quiet -Path regression.log -Pattern '^PASS goals')) { throw 'Match regression test failed' }
       - name: Run manual 3v3 through the packaged Windows launcher
         shell: pwsh
         env:
