@@ -11,17 +11,26 @@ if len(sys.argv) > 2:
     print("Checking packaged runtime", sys.version)
 
 sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
-from arena_player import (HOME, AWAY, Match, PlayerPort, match_socket, mujoco,
+print('Loading simulator', flush=True)
+from arena_player import (glfw, HOME, AWAY, Match, PlayerPort, match_socket, mujoco,
                           resume_after_goal, simplify_inter_robot_contacts)
 
 
 async def main():
+    print("Initializing GLFW", flush=True)
+    assert glfw.init()
+    glfw.window_hint(glfw.VISIBLE, glfw.FALSE)
+    window = glfw.create_window(640, 480, "Match check", None, None)
+    assert window
+    glfw.make_context_current(window)
+    print("Creating players", flush=True)
     roster = HOME + AWAY
     arena = Match(roster=roster, programs=dict.fromkeys(roster, "manual"),
                   spectators=False, field_style="solid")
     simplify_inter_robot_contacts(arena, roster)
     arena.renderer.close()
     arena.score = [0, 0]
+    print("Starting match", flush=True)
     player = PlayerPort("test", arena.players[0][1])
     sock = match_socket("127.0.0.1", 0)
     port = sock.getsockname()[1]
@@ -75,4 +84,7 @@ async def main():
 
 if __name__ == "__main__":
     with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
-        runner.run(main())
+        try:
+            runner.run(main())
+        finally:
+            glfw.terminate()

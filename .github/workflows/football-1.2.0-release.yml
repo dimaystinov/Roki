@@ -31,6 +31,8 @@ jobs:
         shell: pwsh
         env:
           ROKI_SOFTWARE_GL: '1'
+          GALLIUM_DRIVER: llvmpipe
+          LP_NUM_THREADS: '2'
         run: |
           $check = 'roki-ng-operator-gui/packaging/game/check_manual_goals.py'
           $p = Start-Process -FilePath 'Roki Football/runtime/pythonw.exe' -ArgumentList "-I -B $check `"Roki Football/game/roki-ng-operator-gui/scripts`" regression.log" -PassThru -WindowStyle Hidden -RedirectStandardOutput 'goals.log' -RedirectStandardError 'goals-errors.log'
@@ -42,6 +44,8 @@ jobs:
         shell: pwsh
         env:
           ROKI_SOFTWARE_GL: '1'
+          GALLIUM_DRIVER: llvmpipe
+          LP_NUM_THREADS: '2'
         run: |
           $arguments = '--server --home 3 --away 3 --field plain --ip 127.0.0.1 --port 28094 --seconds 4 --programs manual manual manual manual manual manual --check'
           $p = Start-Process -FilePath 'Roki Football/Roki Football Server.exe' -ArgumentList $arguments -WindowStyle Hidden -PassThru
