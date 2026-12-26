@@ -25,7 +25,7 @@ jobs:
         run: |
           python roki-ng-operator-gui/packaging/game/package_server.py Roki-Football-Server-Windows-x64.zip release
           if ($LASTEXITCODE) { throw 'Packaging failed' }
-          tar -xf release/Roki-Football-Server-Windows-x64.zip
+          python -m zipfile -e release/Roki-Football-Server-Windows-x64.zip .
           if ($LASTEXITCODE) { throw 'Unpack failed' }
       - name: Test goals, post-goal motion and port reuse in shipped runtime
         shell: pwsh
