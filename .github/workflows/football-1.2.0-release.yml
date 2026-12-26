@@ -1,0 +1,84 @@
+name: Publish Roki Football Server 1.2.0
+on:
+  push:
+    branches: [codex/football-1.2.0]
+permissions:
+  contents: read
+concurrency: football-1.2.0-release
+jobs:
+  package:
+    if: github.repository == 'dimaystinov/Roki'
+    runs-on: windows-2022
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Fetch Windows runtime and models
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download football-1.1.0 --pattern 'Roki-Football-Server-Windows-x64.zip'
+      - name: Verify original and package release
+        run: |
+          python roki-ng-operator-gui/packaging/game/package_server.py Roki-Football-Server-Windows-x64.zip release
+          if ($LASTEXITCODE) { throw 'Packaging failed' }
+          tar -xf release/Roki-Football-Server-Windows-x64.zip
+          if ($LASTEXITCODE) { throw 'Unpack failed' }
+      - name: Test goals, post-goal motion and port reuse in shipped runtime
+        shell: pwsh
+        env:
+          ROKI_SOFTWARE_GL: '1'
+        run: |
+          $check = 'roki-ng-operator-gui/packaging/game/check_manual_goals.py'
+          $p = Start-Process -FilePath 'Roki Football/runtime/pythonw.exe' -ArgumentList "-I -B $check `"Roki Football/game/roki-ng-operator-gui/scripts`"" -PassThru -WindowStyle Hidden -RedirectStandardOutput 'goals.log' -RedirectStandardError 'goals-errors.log'
+          if (-not $p.WaitForExit(240000)) { throw 'Goal test timed out' }
+          Get-Content goals.log,goals-errors.log
+          if ($p.ExitCode -ne 0 -or !(Select-String -Quiet -Path goals.log -Pattern '^PASS goals')) { throw 'Match regression test failed' }
+      - name: Run manual 3v3 through the packaged Windows launcher
+        shell: pwsh
+        env:
+          ROKI_SOFTWARE_GL: '1'
+        run: |
+          $arguments = '--server --home 3 --away 3 --field plain --ip 127.0.0.1 --port 28094 --seconds 4 --programs manual manual manual manual manual manual --check'
+          $p = Start-Process -FilePath 'Roki Football/Roki Football Server.exe' -ArgumentList $arguments -WindowStyle Hidden -PassThru
+          $finished = $p.WaitForExit(240000)
+          $logs = "$env:LOCALAPPDATA/RokiFootball/game-*.log"
+          Get-Content $logs -Tail 60
+          if (!$finished -or $p.ExitCode -ne 0) { throw 'Launcher failed' }
+          foreach ($pattern in '^MATCH READY 3 3','^FINISH ') {
+            if (!(Select-String -Quiet -Path $logs -Pattern $pattern)) { throw "Missing $pattern" }
+          }
+          if (Select-String -Quiet -Path $logs -Pattern 'Traceback|Fatal Python error') { throw 'Server process error' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: football-1.2.0
+          path: release/
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
+  publish:
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: football-1.2.0
+          path: release
+      - name: Publish verified server archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd release && sha256sum --check SHA256SUMS.txt)
+          gh release create football-1.2.0 --draft --target "$GITHUB_SHA" \
+            --title "Roki Football Server 1.2.0 — счёт и продолжение игры после гола" \
+            --notes-file docs/Football-1.2.0-RU.md release/*.zip release/SHA256SUMS.txt
+          gh release edit football-1.2.0 --draft=false --latest

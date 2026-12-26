@@ -85,7 +85,7 @@ def camera_process(model_path, distance, address, base_port, seconds, viewer, co
             request = connection.recv()
             if request is None:
                 break
-            prefix, destination, qpos, qvel, act, ctrl, mocap_pos, mocap_quat, sim_time = request
+            prefix, destination, qpos, qvel, act, ctrl, mocap_pos, mocap_quat, sim_time, score = request
             try:
                 started = time.perf_counter()
                 if destination:
@@ -150,8 +150,9 @@ def camera_process(model_path, distance, address, base_port, seconds, viewer, co
                                           mujoco.mjtCatBit.mjCAT_ALL, scene)
                     mujoco.mjr_render(rect, scene, context)
                     mujoco.mjr_overlay(mujoco.mjtFont.mjFONT_NORMAL, mujoco.mjtGridPos.mjGRID_TOPLEFT,
-                                       rect, f"3 vs 3    {int(data.time)} / {int(seconds)} s\n"
-                                       f"{address}:{base_port}-{base_port+5} UDP\n"
+                                       rect, f"Home {score[0]} - {score[1]} Away    {int(data.time)} / {int(seconds)} s\n"
+                                       + ("TIME UP - press R to restart\n" if data.time >= seconds else "")
+                                       + f"{address}:{base_port}-{base_port+5} UDP\n"
                                        "R: restart   Esc: close", "", context)
                     glfw.swap_buffers(window)
                     last_field_draw = time.monotonic()
@@ -212,7 +213,8 @@ class CameraWorker:
         owner, prefix, destination = self.queue.popleft()
         data = self.match.data
         snapshot = (prefix, destination, data.qpos.copy(), data.qvel.copy(), data.act.copy(),
-                    data.ctrl.copy(), data.mocap_pos.copy(), data.mocap_quat.copy(), data.time)
+                    data.ctrl.copy(), data.mocap_pos.copy(), data.mocap_quat.copy(), data.time,
+                    tuple(self.match.score))
         self.connection.send(snapshot)
         self.owner = owner
 

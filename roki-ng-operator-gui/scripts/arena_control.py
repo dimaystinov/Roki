@@ -18,6 +18,7 @@ class PlayerPort(asyncio.DatagramProtocol):
         self.cache = {}
         self.jobs = {}
         self.serial = 0
+        self.time_up = False
         self.video = HeadStream(game.world)
         self.subscriptions = {}
         self.sample_sequence = {}
@@ -64,7 +65,7 @@ class PlayerPort(asyncio.DatagramProtocol):
                     sample |= dict(subscription=topic, sequence=sequence)
                     self.transport.sendto(pack(envelope("sample", "data.sample", sample, id=0)), self.peer)
                     self.next_sample[topic] = now + 1/rate
-        if self.drive and self.mode == "MANUAL" and now-self.drive[0] < .35 and not self.busy:
+        if not self.time_up and self.drive and self.mode == "MANUAL" and now-self.drive[0] < .35 and not self.busy:
             _,x,y,yaw = self.drive
             if abs(yaw) > .05:
                 self.begin("game.jump", {"direction":"turn_left" if yaw>0 else "turn_right","fraction":1.})
@@ -77,6 +78,8 @@ class PlayerPort(asyncio.DatagramProtocol):
         return self.task is not None and not self.task.done()
 
     def begin(self, op, args):
+        if self.time_up:
+            raise Fault("invalid_state", "Match finished. Press R on the server to restart.")
         if self.busy:
             raise Fault("busy","Robot is moving",True)
         self.serial += 1
@@ -84,6 +87,8 @@ class PlayerPort(asyncio.DatagramProtocol):
         self.jobs[job["job_id"]] = job
         if len(self.jobs)>32:
             del self.jobs[next(iter(self.jobs))]
+        if op in ("motion.pose", "motion.get_up", "motion.kick"):
+            print(f"UDP {self.port} job {self.serial} {op} {args}", flush=True)
         async def execute():
             try:
                 if op == "motion.get_up":
@@ -95,6 +100,9 @@ class PlayerPort(asyncio.DatagramProtocol):
                 job.update(status="cancelled")
             except Exception as exc:
                 job.update(status="failed",reason=str(exc))
+            finally:
+                if op.startswith("motion.") or job["status"] == "failed":
+                    print(f"UDP {self.port} job {job}", flush=True)
         self.task = asyncio.create_task(execute())
         return dict(accepted=True,job_id=job["job_id"])
 
@@ -224,9 +232,13 @@ class PlayerPort(asyncio.DatagramProtocol):
         if op == "motion.kick":
             return self.begin(op,dict(leg=choice(b,"leg","right",("left","right")),power=number(b,"power",80,1,100,True),offset=0))
         if op == "motion.get_up":
-            return self.begin(op,{})
+            return self.begin(op, {"crouch": choice(b, "crouch", "off", ("off", "on", "centered"))})
         if op == "motion.pose":
-            return self.begin(op,{"name":choice(b,"name","base_stand",("base_stand","crouch"))})
+            name = choice(b, "name", "base_stand", ("base_stand", "stand", "crouch", "head_field"))
+            args = {"name": name}
+            if name == "crouch":
+                args["crouch"] = choice(b, "crouch", "on", ("on", "centered"))
+            return self.begin(op, args)
         raise Fault("not_supported",f"Unsupported match operation: {op}")
 
     @staticmethod
@@ -243,3 +255,5 @@ class PlayerPort(asyncio.DatagramProtocol):
         if self.task:
             await asyncio.gather(self.task,return_exceptions=True)
         self.transport.close()
+        # Selector transports release their socket in the next event-loop turn.
+        await asyncio.sleep(0)

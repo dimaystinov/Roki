@@ -91,6 +91,33 @@ def simplify_inter_robot_contacts(arena, roster):
     mujoco.mj_forward(model, arena.data)
 
 
+def resume_after_goal(arena):
+    """Keep live manual controls, physics time and camera subscriptions intact."""
+    ref = arena.referee
+    arena.score[0 if ref.goal == "goal_blue" else 1] += 1
+    # Prefer the centre mark. Leave room for a fallen robot or a moving leg.
+    points = [(x * .25, y * .25) for x in range(-5, 6) for y in range(-3, 4)]
+    players = arena.data.xpos[list(ref.teams), :2]
+    def clearance(point):
+        return np.linalg.norm(players - point, axis=1).min()
+    spot = next((p for p in sorted(points, key=lambda p:p[0]**2+p[1]**2)
+                 if clearance(p) >= .48), None)
+    if spot is None:
+        spot = max(points, key=clearance)
+    print(f"MATCH {arena.data.time:.2f} {ref.goal} score={arena.score} ball={spot}", flush=True)
+    ref.ball.qpos[:] = [*spot, ref.radius, 1., 0., 0., 0.]
+    ref.ball.qvel[:] = 0.
+    start = arena.model.joint("soccer_ball_joint").dofadr.item()
+    arena.data.qacc_warmstart[start:start+6] = 0.
+    for world, *_ in arena.players:
+        if world.kick_contact:
+            world.kick_contact.completed = True
+    arena.restart_xy = spot
+    arena.ball_movement_logged = False
+    ref.reset()
+    mujoco.mj_forward(arena.model, arena.data)
+
+
 async def play(window, args):
     roster = HOME[:args.home] + AWAY[:args.away]
     programs = dict(zip(roster, args.programs))
@@ -100,6 +127,7 @@ async def play(window, args):
     # Python's GIL for seconds on software GL, so a thread is not sufficient.
     arena.camera_worker = None
     arena.camera_workers = {}
+    arena.score = [0, 0]
     camera_files = None
     if all(program == "manual" for program in programs.values()):
         simplify_inter_robot_contacts(arena, roster)
@@ -210,6 +238,13 @@ async def play(window, args):
             before_advance = time.perf_counter()
             if not finished():
                 arena.advance()
+                if arena.referee.goal and arena.camera_worker and not args.check:
+                    resume_after_goal(arena)
+                if finished():
+                    print(f"MATCH FINISHED {arena.data.time:.2f} {arena.referee.goal or 'time up'}", flush=True)
+                    for endpoint in ports:
+                        endpoint.time_up = True
+                        endpoint.halt()
                 for wake, future in arena.waiters:
                     if wake <= arena.data.time + 1e-8 and not future.done():
                         future.set_result(None)
